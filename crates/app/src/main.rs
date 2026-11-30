@@ -165,6 +165,10 @@ struct Root {
     confirm_unlink_repo: Option<devspace_core::RepoId>,
     /// Project-page filter: show only tasks carrying this tag.
     tag_filter: Option<String>,
+    /// Project-page tab the person picked, with the project it was picked in.
+    /// `None` (or another project) falls back to the default: Notes, or Tasks
+    /// when the project has no notes.
+    project_tab: Option<(i64, project_page::ProjectTab)>,
     terminal_open: bool,
     // Command palette overlay (see palette.rs) and the focus to restore on close.
     palette: Option<Entity<palette::CommandPalette>>,
@@ -1329,6 +1333,7 @@ fn main() -> Result<()> {
                         open_task: None,
                         confirm_unlink_repo: None,
                         tag_filter: None,
+                        project_tab: None,
                         palette: None,
                         palette_prev_focus: None,
                         run_panel,

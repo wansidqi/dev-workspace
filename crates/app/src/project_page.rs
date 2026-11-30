@@ -28,6 +28,13 @@ const NOTE_HOVER_KEY_BASE: u64 = 3_000_000;
 const TWO_COLUMN_MIN_WIDTH: f32 = 960.0;
 const RAIL_WIDTH: f32 = 340.0;
 
+/// The two tabs of the project page's main column.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ProjectTab {
+    Notes,
+    Tasks,
+}
+
 /// Colour for each task status, shared by the strip, rows and chips.
 fn status_color(theme: &GlassTheme, status: TaskStatus) -> Hsla {
     status_style(theme, status).1
@@ -247,17 +254,66 @@ impl Root {
         let two_columns = canvas_width >= TWO_COLUMN_MIN_WIDTH;
 
         let header = self.project_header(&project, &raw_tasks, repos.len(), cx);
-        let main_section: AnyElement = self
-            .tasks_section(
-                &tasks,
-                raw_tasks.is_empty(),
-                &task_counts,
-                &project_tags,
-                active_tag.as_deref(),
-                cx,
+        // Notes open first; a project without notes opens on Tasks. A tab the
+        // person picked sticks, but only within the project they picked it in.
+        let note_count = notes.len();
+        let task_count = tasks.len();
+        let tab = match self.project_tab {
+            Some((id, tab)) if id == project.id.0 as i64 => tab,
+            _ if note_count > 0 => ProjectTab::Notes,
+            _ => ProjectTab::Tasks,
+        };
+        let pid = project.id.0 as i64;
+        let tab_bar = crate::ui::tab_bar(&theme)
+            .child(
+                crate::ui::tab(
+                    &theme,
+                    "project-tab-notes",
+                    "Notes",
+                    Some(note_count),
+                    tab == ProjectTab::Notes,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.project_tab = Some((pid, ProjectTab::Notes));
+                    cx.notify();
+                })),
             )
+            .child(
+                crate::ui::tab(
+                    &theme,
+                    "project-tab-tasks",
+                    "Tasks",
+                    Some(task_count),
+                    tab == ProjectTab::Tasks,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.project_tab = Some((pid, ProjectTab::Tasks));
+                    cx.notify();
+                })),
+            )
+            .child(div().flex_1())
+            .when(tab == ProjectTab::Tasks, |d| d.child(self.sync_status(cx)));
+        let tab_body: AnyElement = match tab {
+            ProjectTab::Notes => self.notes_panel(notes, cx).into_any_element(),
+            ProjectTab::Tasks => self
+                .tasks_section(
+                    &tasks,
+                    raw_tasks.is_empty(),
+                    &task_counts,
+                    &project_tags,
+                    active_tag.as_deref(),
+                    cx,
+                )
+                .into_any_element(),
+        };
+        let main_section: AnyElement = div()
+            .flex()
+            .flex_col()
+            .gap(theme.space_4)
+            .child(tab_bar)
+            .child(tab_body)
             .into_any_element();
-        let rail = self.project_rail(notes, repos, &repo_link_counts, &unreadable_repos, cx);
+        let rail = self.project_rail(repos, &repo_link_counts, &unreadable_repos, cx);
 
         let body = if two_columns {
             div()
@@ -545,33 +601,6 @@ impl Root {
             .flex()
             .flex_col()
             .gap(theme.space_3)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(theme.space_2)
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(theme.space_2)
-                            .child(
-                                div()
-                                    .t_heading()
-                                    .text_color(theme.text_primary)
-                                    .child("Tasks"),
-                            )
-                            .child(
-                                div()
-                                    .t_small()
-                                    .t_code()
-                                    .text_color(theme.text_muted)
-                                    .child(tasks.len().to_string()),
-                            )
-                            .child(self.sync_status(cx)),
-                    ),
-            )
             .children(filters)
             .child(self.new_task_input.clone())
             .child(if rows.is_empty() {
@@ -840,15 +869,8 @@ impl Root {
         }
     }
 
-    /// Notes, files and repositories.
-    fn project_rail(
-        &mut self,
-        notes: Vec<Note>,
-        repos: Vec<Repo>,
-        repo_link_counts: &HashMap<RepoId, usize>,
-        unreadable_repos: &[String],
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// The notes tab: note rows, then the "new note" field.
+    fn notes_panel(&mut self, notes: Vec<Note>, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let note_count = notes.len();
         let editing_note_id = self.editing_note.as_ref().map(|(id, _)| *id);
@@ -871,12 +893,15 @@ impl Root {
                 let hovered = self.hovered == Some(key);
                 div()
                     .id(("note", id.0 as u64))
+                    .relative()
                     .flex()
                     .items_center()
-                    .gap(theme.space_2)
-                    .h(px(34.0))
+                    .gap(theme.space_3)
+                    .min_h(px(48.0))
                     .px(theme.space_2)
-                    .rounded(theme.radius_md)
+                    .py(theme.space_2)
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
                     .cursor_pointer()
                     .when(hovered, |d| d.bg(theme.surface_hover))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -885,92 +910,86 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_note(id, open_title.clone().into(), cx);
                     }))
-                    .child(icon(note_icon(note.kind), 15.0, theme.text_muted))
+                    .child(icon(note_icon(note.kind), 16.0, theme.text_muted))
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
                             .flex_1()
                             .min_w(px(0.0))
-                            .truncate()
-                            .t_body()
-                            .text_color(theme.text_primary)
-                            .child(note.title.clone()),
+                            .child(
+                                div()
+                                    .t_body()
+                                    .text_color(theme.text_primary)
+                                    .truncate()
+                                    .child(note.title.clone()),
+                            )
+                            .child(
+                                div().t_small().t_code().text_color(theme.text_muted).child(
+                                    format!("updated {}", date::format_date(note.updated_at)),
+                                ),
+                            ),
                     )
                     .when(note.kind != NoteKind::Note, |d| {
+                        d.child(chip(&theme, note.kind.label(), theme.text_muted))
+                    })
+                    // Row actions float over the right edge, like task rows.
+                    .when(hovered, |d| {
                         d.child(
                             div()
-                                .t_micro()
-                                .t_code()
-                                .text_color(theme.text_muted)
-                                .child(note.kind.label().to_uppercase()),
+                                .absolute()
+                                .right(px(6.0))
+                                .top(px(6.0))
+                                .flex()
+                                .items_center()
+                                .p(px(1.0))
+                                .rounded(theme.radius_md)
+                                .bg(theme.surface_raised)
+                                .border_1()
+                                .border_color(theme.border_light)
+                                .child(
+                                    icon_button(
+                                        &theme,
+                                        Icon::Pencil,
+                                        ("note-edit", id.0 as u64),
+                                        theme.text_primary,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.start_editing_note(id, title.clone().into(), cx);
+                                            cx.stop_propagation();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    icon_button(
+                                        &theme,
+                                        Icon::Trash,
+                                        ("note-delete", id.0 as u64),
+                                        theme.danger,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.state.update(cx, |state, cx| {
+                                                state.delete_note(id);
+                                                cx.notify();
+                                            });
+                                            cx.stop_propagation();
+                                        },
+                                    )),
+                                ),
                         )
-                    })
-                    .child(if hovered {
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .child(
-                                icon_button(
-                                    &theme,
-                                    Icon::Pencil,
-                                    ("note-edit", id.0 as u64),
-                                    theme.text_primary,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.start_editing_note(id, title.clone().into(), cx);
-                                        cx.stop_propagation();
-                                    },
-                                )),
-                            )
-                            .child(
-                                icon_button(
-                                    &theme,
-                                    Icon::Trash,
-                                    ("note-delete", id.0 as u64),
-                                    theme.danger,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.state.update(cx, |state, cx| {
-                                            state.delete_note(id);
-                                            cx.notify();
-                                        });
-                                        cx.stop_propagation();
-                                    },
-                                )),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_none()
-                            .t_small()
-                            .t_code()
-                            .text_color(theme.text_muted)
-                            .child(date::format_date(note.updated_at))
-                            .into_any_element()
                     })
                     .into_any_element()
             })
             .collect();
 
-        let notes_content = div()
+        div()
             .flex()
             .flex_col()
-            .gap(theme.space_1)
-            .children(note_rows)
-            .when(note_count == 0, |d| {
-                d.child(
-                    div()
-                        .px(theme.space_2)
-                        .t_small()
-                        .text_color(theme.text_secondary)
-                        .child("No notes yet."),
-                )
-            })
+            .gap(theme.space_3)
             .child(
                 div()
-                    .mt(theme.space_1)
                     .flex()
                     .items_center()
                     .gap(theme.space_2)
@@ -992,8 +1011,36 @@ impl Root {
                             cx.listener(|this, _, window, cx| this.create_project_todo(window, cx)),
                         ),
                     ),
-            );
+            )
+            .child(if note_count == 0 {
+                empty_state(
+                    &theme,
+                    Icon::FileText,
+                    "No notes yet",
+                    "Type a title above and press Enter to start a note, or add a Todo checklist.",
+                    None,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .children(note_rows)
+                    .into_any_element()
+            })
+    }
 
+    /// Files and repositories.
+    fn project_rail(
+        &mut self,
+        repos: Vec<Repo>,
+        repo_link_counts: &HashMap<RepoId, usize>,
+        unreadable_repos: &[String],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
         let confirm_unlink = self.confirm_unlink_repo;
         let repo_rows: Vec<AnyElement> = repos
             .into_iter()
@@ -1157,12 +1204,6 @@ impl Root {
             .flex()
             .flex_col()
             .gap(theme.space_6)
-            .child(rail_section(
-                &theme,
-                "Notes",
-                Some(note_count),
-                notes_content,
-            ))
             .child(rail_section(
                 &theme,
                 "Files",

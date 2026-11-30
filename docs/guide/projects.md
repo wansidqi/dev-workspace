@@ -12,9 +12,15 @@ A project groups everything for one piece of work: its tasks, notes, files, cred
 
 The top shows the project's name, when it was created, how many repositories it has, **Open in IDE** and **New task**. Under it, a strip shows how many tasks are To do, In progress, Blocked and Done.
 
-Below that is the task tree (see [Tasks and subtasks](topic:tasks)). A side rail on the right holds three lists:
+Below that, two tabs share the main area:
 
 - **Notes.** The project's own notes, most recent first. Click one to open it. See [Notes](topic:notes).
+- **Tasks.** The task list (see [Tasks and subtasks](topic:tasks)).
+
+The page opens on **Notes**. If the project has no notes yet it opens on **Tasks** instead. The tab you pick stays while you are in that project.
+
+A side rail on the right holds two lists:
+
 - **Files.** Files attached to the project. See [Attachments](topic:attachments).
 - **Repositories.** The git repositories linked to the project.
 
