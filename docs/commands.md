@@ -51,7 +51,12 @@ The optimised executable is `target\release\devspace.exe` (in this repo: `D:\dev
 
 Production notes:
 
-To archive a release without replacing older ones, run `powershell -File scripts\release.ps1`. It builds and copies `devspace.exe` plus a `BUILD.txt` (commit hash) into `releases\<yyyy-MM-dd>\`. A second release on the same day goes to `releases\<yyyy-MM-dd_HHmmss>\`. The `releases` folder is git-ignored.
+To archive a release without replacing older ones:
+
+- Windows: `powershell -File scripts\release.ps1 -Name <feature>` (or run from the repo root without `-Name`). It builds and copies `devspace.exe` plus a `BUILD.txt` (commit hash) into `releases\<yyyy-MM-dd>_<HHmmss>[_<name>]\`.
+- Linux: `./scripts/release.sh <feature>` (or no name). It builds a CPU-native release (`RUSTFLAGS="-C target-cpu=native"` by default) and copies `target/release/devspace` plus a `BUILD.txt` into `releases/<yyyy-MM-dd>_<HHmmss>[_<name>]/`.
+
+The `releases` folder is git-ignored.
 
 - A release build is slower to compile than a debug build (a few minutes the first time), then incremental.
 - The QA environment variables above are ignored in release; the app always uses the OS data folder.

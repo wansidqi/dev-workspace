@@ -307,9 +307,16 @@ fn os_is_dark(appearance: WindowAppearance) -> bool {
 /// the user asked to reduce transparency.
 fn background_for(reduce_transparency: bool) -> WindowBackgroundAppearance {
     if reduce_transparency {
-        WindowBackgroundAppearance::Opaque
-    } else {
+        return WindowBackgroundAppearance::Opaque;
+    }
+    // Mica is Windows 11-only, so other systems get an opaque backdrop.
+    #[cfg(target_os = "windows")]
+    {
         WindowBackgroundAppearance::MicaBackdrop
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        WindowBackgroundAppearance::Opaque
     }
 }
 
@@ -1148,6 +1155,8 @@ fn main() -> Result<()> {
                     traffic_light_position: None,
                 }),
                 window_background: background,
+                // Matches devspace.desktop so Linux shows the app's icon.
+                app_id: Some("devspace".into()),
                 ..Default::default()
             },
             |window, cx| {
