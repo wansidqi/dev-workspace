@@ -1,5 +1,5 @@
+use crate::db::{params, Connection, Row};
 use devspace_core::{Project, ProjectId};
-use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::StorageError;
 
@@ -40,14 +40,12 @@ impl ProjectRepo {
     }
 
     pub fn get(conn: &Connection, id: ProjectId) -> Result<Option<Project>, StorageError> {
-        conn.query_row(
+        conn.query_opt(
             "SELECT id, name, description, archived, created_at, updated_at
              FROM projects WHERE id = ?1",
             params![id.0],
             Self::from_row,
         )
-        .optional()
-        .map_err(StorageError::from)
     }
 
     pub fn list(conn: &Connection, include_archived: bool) -> Result<Vec<Project>, StorageError> {
@@ -58,18 +56,16 @@ impl ProjectRepo {
             "SELECT id, name, description, archived, created_at, updated_at FROM projects
              WHERE archived = 0 ORDER BY name"
         };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map([], Self::from_row)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+
+        let rows = conn.query(sql, [], Self::from_row)?;
+        Ok(rows)
     }
 
     pub fn delete(conn: &Connection, id: ProjectId) -> Result<(), StorageError> {
-        conn.execute("DELETE FROM projects WHERE id = ?1", params![id.0])?;
-        Ok(())
+        crate::mysql_db::delete_project_tree(conn, id.0)
     }
 
-    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Project> {
+    fn from_row(row: &Row) -> Result<Project, StorageError> {
         Ok(Project {
             id: ProjectId(row.get(0)?),
             name: row.get(1)?,
@@ -84,12 +80,10 @@ impl ProjectRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{migrations::run_migrations, open_in_memory};
+    use crate::scratch_connection;
 
     fn setup() -> Connection {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
-        conn
+        scratch_connection()
     }
 
     #[test]

@@ -1,14 +1,7 @@
-//! The "Workspace tools" card on the project page: open the project in the
-//! user's IDE (with an editable command) and back up / export / import.
-//! Slow work (copying files, SQLite) runs on a background task with its own
-//! database connection so the UI thread never blocks; the result shows as a
-//! notice.
+//! The Settings view: appearance, git, terminal, editor and data settings,
+//! plus "Open in IDE" for the project page.
 
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use devspace_core::ProjectId;
-use gpui::{div, prelude::*, px, Context, Entity, PathPromptOptions, SharedString, Window};
+use gpui::{div, prelude::*, px, Context, Entity, SharedString, Window};
 
 use crate::ide;
 use crate::motion;
@@ -17,17 +10,6 @@ use crate::state::AppState;
 use crate::text_input::TextInput;
 use crate::theme::{GlassTheme, ThemeMode, TypeScale};
 use crate::ui::{button, page_header, section_label, segment, segmented, switch, ButtonKind, Icon};
-
-/// How long a background connection waits for the app's own connection to
-/// release the database before giving up.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// What a finished background job reports.
-struct JobDone {
-    message: String,
-    /// A project the job added to the database; the app should select it.
-    imported: Option<ProjectId>,
-}
 
 pub struct WorkspaceTools {
     state: Entity<AppState>,
@@ -38,27 +20,6 @@ pub struct WorkspaceTools {
     github: Entity<crate::github_panel::GithubPanel>,
     /// Result of the last action: (message, is_error).
     notice: Option<(String, bool)>,
-    /// A backup/export/import is running; further ones are refused.
-    busy: bool,
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// A second, short-lived connection for background jobs. WAL mode lets it
-/// read while the app's connection is open; the busy timeout covers writes.
-fn job_connection(
-    paths: &devspace_storage::WorkspacePaths,
-) -> Result<rusqlite::Connection, String> {
-    let conn = devspace_storage::open_connection(&paths.database_file())
-        .map_err(|e| format!("Couldn't open the database: {e}"))?;
-    conn.busy_timeout(BUSY_TIMEOUT)
-        .map_err(|e| format!("Couldn't open the database: {e}"))?;
-    Ok(conn)
 }
 
 impl WorkspaceTools {
@@ -97,7 +58,6 @@ impl WorkspaceTools {
             scrollback_input,
             github,
             notice: None,
-            busy: false,
         }
     }
 
@@ -201,145 +161,19 @@ impl WorkspaceTools {
         .detach();
     }
 
-    /// Runs `job` on a background thread and shows its outcome.
-    fn run_job(
-        &mut self,
-        cx: &mut Context<Self>,
-        running: &str,
-        job: impl FnOnce() -> Result<JobDone, String> + Send + 'static,
-    ) {
-        if self.busy {
-            self.notice = Some(("Another backup, export or import is running".into(), true));
-            cx.notify();
-            return;
-        }
-        self.busy = true;
-        self.notice = Some((running.to_string(), false));
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { job() }).await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                this.notice = Some(match result {
-                    Ok(done) => {
-                        if let Some(project) = done.imported {
-                            this.state.update(cx, |state, cx| {
-                                state.adopt_imported_project(project);
-                                cx.notify();
-                            });
-                        }
-                        (done.message, false)
-                    }
-                    Err(message) => (message, true),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Shows the SQLite database file in the file manager. Notes and attachments
-    /// live in the folders next to it.
-    fn reveal_database(&mut self, cx: &mut Context<Self>) {
-        let db = self.state.read(cx).workspace_paths().database_file();
-        self.notice = Some(match crate::external::reveal(&db) {
+    /// Shows the local data folder (settings and downloaded files).
+    fn reveal_data_folder(&mut self, cx: &mut Context<Self>) {
+        let settings = self
+            .state
+            .read(cx)
+            .workspace_paths()
+            .root()
+            .join("storage.txt");
+        self.notice = Some(match crate::external::reveal(&settings) {
             Ok(()) => ("Opened the data folder".to_string(), false),
             Err(message) => (message, true),
         });
         cx.notify();
-    }
-
-    fn backup(&mut self, cx: &mut Context<Self>) {
-        let paths = self.state.read(cx).workspace_paths().clone();
-        self.run_job(cx, "Backing up the workspace…", move || {
-            let conn = job_connection(&paths)?;
-            let report = devspace_storage::backup_workspace(&conn, &paths, now_secs())
-                .map_err(|e| format!("Backup failed: {e}"))?;
-            Ok(JobDone {
-                message: format!(
-                    "Backed up the database and {} files to {}",
-                    report.files,
-                    report.dir.display()
-                ),
-                imported: None,
-            })
-        });
-    }
-
-    /// Asks for a folder, then calls `then` with it (unless cancelled).
-    fn pick_folder(
-        &mut self,
-        prompt: &'static str,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
-    ) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(prompt.into()),
-        });
-        cx.spawn(async move |this, cx| {
-            // Err = picker unavailable, Ok(None) = cancelled.
-            let Ok(Ok(Some(paths))) = picked.await else {
-                return;
-            };
-            let Some(folder) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| then(this, folder, cx));
-        })
-        .detach();
-    }
-
-    fn export(&mut self, cx: &mut Context<Self>) {
-        let Some(project) = self.state.read(cx).selected_project else {
-            return;
-        };
-        let paths = self.state.read(cx).workspace_paths().clone();
-        self.pick_folder("Export here", cx, move |this, parent, cx| {
-            this.run_job(cx, "Exporting the project…", move || {
-                let conn = job_connection(&paths)?;
-                let report = devspace_storage::export_project(&conn, &paths, project, &parent)
-                    .map_err(|e| format!("Export failed: {e}"))?;
-                let missing = if report.missing_files > 0 {
-                    format!(" ({} files were missing and skipped)", report.missing_files)
-                } else {
-                    String::new()
-                };
-                Ok(JobDone {
-                    message: format!(
-                        "Exported {} files to {}{missing}",
-                        report.files,
-                        report.dir.display()
-                    ),
-                    imported: None,
-                })
-            });
-        });
-    }
-
-    fn import(&mut self, cx: &mut Context<Self>) {
-        let paths = self.state.read(cx).workspace_paths().clone();
-        self.pick_folder("Import this export folder", cx, move |this, folder, cx| {
-            this.run_job(cx, "Importing the project…", move || {
-                let mut conn = job_connection(&paths)?;
-                let report = devspace_storage::import_project(&mut conn, &paths, &folder)
-                    .map_err(|e| format!("Import failed: {e}"))?;
-                let skipped = if report.skipped.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({} items skipped)", report.skipped.len())
-                };
-                Ok(JobDone {
-                    message: format!(
-                        "Imported \"{}\": {} tasks, {} notes, {} attachments{skipped}",
-                        report.name, report.tasks, report.notes, report.attachments
-                    ),
-                    imported: Some(report.project_id),
-                })
-            });
-        });
     }
 }
 
@@ -422,13 +256,11 @@ impl Render for WorkspaceTools {
                 settings.background_fetch,
             )
         };
-        let busy = self.busy;
-        let has_project = self.state.read(cx).selected_project.is_some();
-        let db_path = self
+        let folder = self
             .state
             .read(cx)
             .workspace_paths()
-            .database_file()
+            .root()
             .display()
             .to_string();
 
@@ -507,67 +339,22 @@ impl Render for WorkspaceTools {
         let data = setting_group(
             &theme,
             "Data",
-            vec![
-                setting_row(
-                    &theme,
-                    "Data location",
-                    format!("{db_path}. Notes and attachments are in the folders beside it."),
-                    button(
-                        &theme,
-                        "reveal-database",
-                        ButtonKind::Secondary,
-                        Some(Icon::FolderOpen),
-                        "Show in folder",
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.reveal_database(cx))),
+            vec![setting_row(
+                &theme,
+                "Data location",
+                format!(
+                    "Your data is in MySQL and object storage. {folder} holds the connection \
+                     settings (storage.txt) and downloaded files."
                 ),
-                setting_row(
+                button(
                     &theme,
-                    "Back up workspace",
-                    "Copies the database and every project's files to a dated folder.",
-                    button(
-                        &theme,
-                        "backup-workspace",
-                        ButtonKind::Secondary,
-                        Some(Icon::Archive),
-                        "Back up",
-                    )
-                    .when(busy, |b| b.opacity(0.5))
-                    .on_click(cx.listener(|this, _, _, cx| this.backup(cx))),
-                ),
-                setting_row(
-                    &theme,
-                    "Export project",
-                    if has_project {
-                        "Writes the selected project, its notes and files to a folder you choose. Credentials are never exported."
-                    } else {
-                        "Select a project first."
-                    },
-                    button(
-                        &theme,
-                        "export-project",
-                        ButtonKind::Secondary,
-                        Some(Icon::Upload),
-                        "Export…",
-                    )
-                    .when(busy || !has_project, |b| b.opacity(0.5))
-                    .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
-                ),
-                setting_row(
-                    &theme,
-                    "Import project",
-                    "Adds an exported project as a new project. Nothing existing is changed.",
-                    button(
-                        &theme,
-                        "import-project",
-                        ButtonKind::Secondary,
-                        Some(Icon::Download),
-                        "Import…",
-                    )
-                    .when(busy, |b| b.opacity(0.5))
-                    .on_click(cx.listener(|this, _, _, cx| this.import(cx))),
-                ),
-            ],
+                    "reveal-data",
+                    ButtonKind::Secondary,
+                    Some(Icon::FolderOpen),
+                    "Show in folder",
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.reveal_data_folder(cx))),
+            )],
         );
 
         div()

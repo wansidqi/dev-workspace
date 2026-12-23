@@ -1,5 +1,5 @@
+use crate::db::{params, Connection, Row};
 use devspace_core::{ProjectId, RunCommand, RunCommandId};
-use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::StorageError;
 
@@ -18,13 +18,11 @@ impl RunCommandRepo {
     }
 
     pub fn get(conn: &Connection, id: RunCommandId) -> Result<Option<RunCommand>, StorageError> {
-        conn.query_row(
+        conn.query_opt(
             "SELECT id, project_id, name, command, cwd FROM run_commands WHERE id = ?1",
             params![id.0],
             Self::from_row,
         )
-        .optional()
-        .map_err(StorageError::from)
     }
 
     /// Commands of a project in creation order, so the list is stable.
@@ -32,13 +30,13 @@ impl RunCommandRepo {
         conn: &Connection,
         project_id: ProjectId,
     ) -> Result<Vec<RunCommand>, StorageError> {
-        let mut stmt = conn.prepare(
+        let rows = conn.query(
             "SELECT id, project_id, name, command, cwd FROM run_commands \
              WHERE project_id = ?1 ORDER BY id",
+            params![project_id.0],
+            Self::from_row,
         )?;
-        let rows = stmt.query_map(params![project_id.0], Self::from_row)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        Ok(rows)
     }
 
     /// Updates name, command and cwd; the owning project never changes.
@@ -55,7 +53,7 @@ impl RunCommandRepo {
         Ok(())
     }
 
-    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<RunCommand> {
+    fn from_row(row: &Row) -> Result<RunCommand, StorageError> {
         Ok(RunCommand {
             id: RunCommandId(row.get(0)?),
             project_id: ProjectId(row.get(1)?),
@@ -69,12 +67,11 @@ impl RunCommandRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{migrations::run_migrations, open_in_memory, projects::ProjectRepo};
+    use crate::{projects::ProjectRepo, scratch_connection};
     use devspace_core::Project;
 
     fn setup() -> Connection {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         for id in [1, 2] {
             let project = Project::new(ProjectId(id), "P", 0).unwrap();
             ProjectRepo::insert(&conn, &project).unwrap();

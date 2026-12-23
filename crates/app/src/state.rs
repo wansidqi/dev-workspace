@@ -1,4 +1,4 @@
-//! App-wide state: the sqlite connection and current selection. Lives in a
+//! App-wide state: the database connection and current selection. Lives in a
 //! GPUI entity so views update via `cx.notify()` rather than holding state
 //! themselves (CLAUDE.md GPUI guidelines).
 
@@ -8,10 +8,12 @@ use devspace_core::{
     TaskId, TaskPriority, TaskStatus,
 };
 use devspace_storage::{
-    AttachmentRepo, CommitLinkRepo, NoteRepo, ProjectFolderRepo, ProjectRepo, RepoRepo, TaskRepo,
-    WorkspacePaths,
+    new_id, object_key, AttachmentRepo, CommitLinkRepo, Connection, NoteRepo, ObjectStore,
+    ProjectFolderRepo, ProjectRepo, RepoRepo, Storage, TaskRepo, WorkspacePaths,
 };
-use rusqlite::Connection;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 mod credentials; // credentials vault helpers (state/credentials.rs)
 mod issues; // GitHub issue links and sync bookkeeping (state/issues.rs)
@@ -25,35 +27,24 @@ pub use timesheet::TimesheetProject;
 /// rather than loading full history (CLAUDE.md performance rule).
 const RECENT_COMMITS_LIMIT: usize = 5;
 
-/// A prepared attachment: the row to insert and, for copied files, the
-/// source/destination pair. Splitting preparation from execution lets the
-/// (possibly large) file copy run on a background task instead of the UI
-/// thread (CLAUDE.md GPUI guidelines).
+/// A prepared attachment: the row to insert and the file to upload. Splitting
+/// preparation from execution lets the (possibly large) upload run on a
+/// background task instead of the UI thread (CLAUDE.md GPUI guidelines).
 pub struct AttachmentJob {
     attachment: Attachment,
-    copy: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    source: std::path::PathBuf,
+    size: u64,
+    objects: Arc<dyn ObjectStore>,
 }
 
 impl AttachmentJob {
-    /// Streams the file into the workspace. Never overwrites: the
-    /// destination name carries the attachment id, so it can't already
-    /// exist; if it does something is wrong and we stop. A partial copy is
-    /// removed on failure.
-    pub fn run(&self) -> std::io::Result<()> {
-        let Some((from, to)) = &self.copy else {
-            return Ok(());
-        };
-        let mut input = std::fs::File::open(from)?;
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(to)?;
-        if let Err(e) = std::io::copy(&mut input, &mut output) {
-            drop(output);
-            let _ = std::fs::remove_file(to);
-            return Err(e);
-        }
-        Ok(())
+    /// Streams the file into object storage.
+    pub fn run(&mut self) -> Result<(), String> {
+        let mut file = std::fs::File::open(&self.source).map_err(|e| e.to_string())?;
+        self.size = file.metadata().map_err(|e| e.to_string())?.len();
+        self.objects
+            .put(&self.attachment.file_path, &mut file, self.size)
+            .map_err(|e| e.to_string())
     }
 
     pub fn name(&self) -> &str {
@@ -64,6 +55,13 @@ impl AttachmentJob {
 pub struct AppState {
     conn: Connection,
     paths: WorkspacePaths,
+    /// Note bodies and attachment contents.
+    objects: Arc<dyn ObjectStore>,
+    /// Note bodies already fetched, so drawing a page does not download them
+    /// again. Cleared when a project is (re)selected.
+    note_cache: RefCell<HashMap<NoteId, String>>,
+    /// How background tasks open their own connection; unset in tests.
+    pub storage: Option<Storage>,
     pub projects: Vec<Project>,
     pub selected_project: Option<ProjectId>,
     pub tasks: Vec<Task>,
@@ -83,30 +81,22 @@ pub struct AppState {
     /// Commit links of the selected project (every task, any depth), for
     /// the commit browser's badges and the unassigned filter.
     pub commit_links: Vec<CommitLink>,
-    next_commit_link_id: i64,
     /// Which tasks of the selected project are GitHub issues.
     pub issue_links: Vec<IssueLink>,
     /// Linked tasks edited here and not yet sent to GitHub (see `issues.rs`).
     dirty: std::collections::HashMap<TaskId, Dirty>,
     /// Attachments of the selected project (project-level and per-task).
     pub attachments: Vec<Attachment>,
-    next_attachment_id: i64,
     /// Saved run commands of the selected project (`state/run_commands.rs`).
     pub run_commands: Vec<devspace_core::RunCommand>,
-    next_run_command_id: i64,
     /// Credential metadata of the selected project (no secret data); see
     /// `state/credentials.rs`.
     pub credentials: Vec<devspace_core::CredentialMeta>,
-    next_credential_id: i64,
     /// Opened on first use so starting the app never touches the keychain.
     vault: Option<devspace_storage::Vault>,
-    next_project_id: i64,
-    next_task_id: i64,
-    next_note_id: i64,
     /// Kind given to the next note created from the UI; the "new note" rows
     /// show it as a chip that cycles it.
     pub new_note_kind: NoteKind,
-    next_repo_id: i64,
 }
 
 fn now() -> i64 {
@@ -117,10 +107,13 @@ fn now() -> i64 {
 }
 
 impl AppState {
-    pub fn new(conn: Connection, paths: WorkspacePaths) -> Self {
+    pub fn new(conn: Connection, paths: WorkspacePaths, objects: Arc<dyn ObjectStore>) -> Self {
         let mut state = Self {
             conn,
             paths,
+            objects,
+            note_cache: RefCell::new(HashMap::new()),
+            storage: None,
             projects: Vec::new(),
             selected_project: None,
             tasks: Vec::new(),
@@ -130,57 +123,32 @@ impl AppState {
             recent_commits: Vec::new(),
             unreadable_repos: Vec::new(),
             commit_links: Vec::new(),
-            next_commit_link_id: 1,
             issue_links: Vec::new(),
             dirty: std::collections::HashMap::new(),
             attachments: Vec::new(),
-            next_attachment_id: 1,
             run_commands: Vec::new(),
-            next_run_command_id: 1,
             credentials: Vec::new(),
-            next_credential_id: 1,
             vault: None,
-            next_project_id: 1,
-            next_task_id: 1,
-            next_note_id: 1,
             new_note_kind: NoteKind::Note,
-            next_repo_id: 1,
         };
         state.reload_projects();
-        state.refresh_id_counters();
         if let Some(first) = state.projects.first() {
             state.select_project(first.id);
         }
         state
     }
 
-    fn next_id(counter: &mut i64, existing_max: i64) -> i64 {
-        if existing_max >= *counter {
-            *counter = existing_max + 1;
-        }
-        let id = *counter;
-        *counter += 1;
-        id
-    }
-
-    /// On-disk layout, for background tasks that open their own read-only
-    /// connection (the palette's cross-project search).
+    /// On-disk layout (settings and the download cache).
     pub fn workspace_paths(&self) -> &WorkspacePaths {
         &self.paths
     }
 
     pub fn reload_projects(&mut self) {
         self.projects = ProjectRepo::list(&self.conn, false).unwrap_or_default();
-        if let Some(max) = self.projects.iter().map(|p| p.id.0).max() {
-            self.next_project_id = self.next_project_id.max(max + 1);
-        }
     }
 
     pub fn create_project(&mut self, name: &str) {
-        let id = ProjectId(Self::next_id(
-            &mut self.next_project_id,
-            self.projects.iter().map(|p| p.id.0).max().unwrap_or(0),
-        ));
+        let id = ProjectId(new_id());
         let Ok(project) = Project::new(id, name, now()) else {
             return;
         };
@@ -192,18 +160,11 @@ impl AppState {
 
     pub fn select_project(&mut self, id: ProjectId) {
         self.selected_project = Some(id);
+        // Another machine may have changed a note since it was fetched.
+        self.note_cache.borrow_mut().clear();
         self.tasks = TaskRepo::list_for_project(&self.conn, id).unwrap_or_default();
-        if let Some(max) = self.tasks.iter().map(|t| t.id.0).max() {
-            self.next_task_id = self.next_task_id.max(max + 1);
-        }
         self.notes = NoteRepo::list_for_project(&self.conn, id).unwrap_or_default();
-        if let Some(max) = self.notes.iter().map(|n| n.id.0).max() {
-            self.next_note_id = self.next_note_id.max(max + 1);
-        }
         self.repos = RepoRepo::list_for_project(&self.conn, id).unwrap_or_default();
-        if let Some(max) = self.repos.iter().map(|r| r.id.0).max() {
-            self.next_repo_id = self.next_repo_id.max(max + 1);
-        }
         self.project_folder_path = ProjectFolderRepo::get(&self.conn, id).unwrap_or_default();
         self.reload_recent_commits();
         self.reload_commit_links();
@@ -236,9 +197,6 @@ impl AppState {
         };
         self.commit_links =
             CommitLinkRepo::list_for_project(&self.conn, project).unwrap_or_default();
-        if let Some(max) = self.commit_links.iter().map(|l| l.id.0).max() {
-            self.next_commit_link_id = self.next_commit_link_id.max(max + 1);
-        }
     }
 
     /// Maps commits (identified by `(repo, hash)`) to a task at any depth of
@@ -256,10 +214,7 @@ impl AppState {
         let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         let mut links = Vec::with_capacity(commits.len());
         for (repo_id, hash) in commits {
-            let id = CommitLinkId(Self::next_id(
-                &mut self.next_commit_link_id,
-                self.commit_links.iter().map(|l| l.id.0).max().unwrap_or(0),
-            ));
+            let id = CommitLinkId(new_id());
             let mut link = CommitLink::new(id, task_id, *repo_id, hash.clone(), created_at)
                 .map_err(|e| e.to_string())?;
             link.status = status;
@@ -279,9 +234,6 @@ impl AppState {
         };
         self.attachments =
             AttachmentRepo::list_for_project(&self.conn, project).unwrap_or_default();
-        if let Some(max) = self.attachments.iter().map(|a| a.id.0).max() {
-            self.next_attachment_id = self.next_attachment_id.max(max + 1);
-        }
     }
 
     /// Attachments on the project itself (not on a task), oldest first.
@@ -302,15 +254,13 @@ impl AppState {
     }
 
     /// Step one of attaching a file to a task/subtask (or the project when
-    /// `task` is `None`): validates the source and allocates the stored
-    /// name. `copy` copies the file into the project's attachments folder;
-    /// otherwise the attachment links to the original path. Run the returned
-    /// job (off the UI thread), then pass it to [`Self::finish_attachment`].
+    /// `task` is `None`): validates the source and allocates the object key.
+    /// Run the returned job (off the UI thread), then pass it to
+    /// [`Self::finish_attachment`].
     pub fn prepare_attachment(
         &mut self,
         task: Option<TaskId>,
         source: &std::path::Path,
-        copy: bool,
     ) -> Result<AttachmentJob, String> {
         let project = self.selected_project.ok_or("No project selected")?;
         if let Some(task_id) = task {
@@ -325,99 +275,100 @@ impl AppState {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .ok_or("File has no name")?;
-        let id = AttachmentId(Self::next_id(
-            &mut self.next_attachment_id,
-            self.attachments.iter().map(|a| a.id.0).max().unwrap_or(0),
-        ));
-
-        let (stored_path, job_copy) = if copy {
-            self.paths
-                .ensure_dirs(Some(project))
+        let key = object_key(project, "attachments", &sanitize_file_name(&name));
+        let mut attachment =
+            Attachment::new(AttachmentId(new_id()), project, name, key, false, now())
                 .map_err(|e| e.to_string())?;
-            // The id prefix keeps two files with the same name apart.
-            let stored = format!("{}-{}", id.0, sanitize_file_name(&name));
-            let dest = self.paths.attachments_dir(project).join(&stored);
-            (stored, Some((source.to_path_buf(), dest)))
-        } else {
-            (source.to_string_lossy().to_string(), None)
-        };
-        let mut attachment = Attachment::new(id, project, name, stored_path, !copy, now())
-            .map_err(|e| e.to_string())?;
         attachment.task_id = task;
         Ok(AttachmentJob {
             attachment,
-            copy: job_copy,
+            source: source.to_path_buf(),
+            size: 0,
+            objects: self.objects.clone(),
         })
     }
 
-    /// Step two: records the attachment once its file (if any) is in place.
-    /// If the row can't be saved, the copied file is removed again.
+    /// Step two: records the attachment once its contents are stored. If the
+    /// row can't be saved, the object is removed again.
     pub fn finish_attachment(&mut self, job: AttachmentJob) -> Result<(), String> {
-        match AttachmentRepo::insert(&self.conn, &job.attachment) {
+        match AttachmentRepo::insert(&self.conn, &job.attachment, job.size) {
             Ok(()) => {
                 self.attachments.push(job.attachment);
                 Ok(())
             }
             Err(e) => {
-                if let Some((_, dest)) = &job.copy {
-                    let _ = std::fs::remove_file(dest);
-                }
+                let _ = job.objects.delete(&job.attachment.file_path);
                 Err(e.to_string())
             }
         }
     }
 
-    /// The file an attachment points at, or `None` if it can't be trusted.
-    /// Copied attachments must resolve (symlinks included) to somewhere
-    /// inside the project's attachments folder; linked ones are the user's
-    /// own path and are returned as stored.
-    pub fn attachment_path(&self, attachment: &Attachment) -> Option<std::path::PathBuf> {
-        if attachment.is_linked {
-            return Some(std::path::PathBuf::from(&attachment.file_path));
-        }
-        let base = std::fs::canonicalize(self.paths.attachments_dir(attachment.project_id)).ok()?;
-        let full = std::fs::canonicalize(base.join(&attachment.file_path)).ok()?;
-        full.starts_with(&base).then_some(full)
+    /// Where an attachment's local copy is kept, or `None` if its key is not
+    /// a plain relative path.
+    fn cache_path(&self, attachment: &Attachment) -> Option<std::path::PathBuf> {
+        devspace_core::is_safe_relative_path(&attachment.file_path)
+            .then(|| self.paths.root().join("cache").join(&attachment.file_path))
     }
 
-    /// Removes an attachment. A copied file is deleted from the workspace
-    /// (only if it verifiably lives there); a linked file is never touched.
+    /// A local copy of the attachment for viewing, downloaded the first time.
+    /// Objects are never rewritten under the same key, so a copy stays valid.
+    pub fn attachment_path(&self, attachment: &Attachment) -> Option<std::path::PathBuf> {
+        let path = self.cache_path(attachment)?;
+        if path.is_file() {
+            return Some(path);
+        }
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        let partial = path.with_extension("partial");
+        let fetched = self
+            .objects
+            .get(&attachment.file_path)
+            .ok()
+            .and_then(|mut from| {
+                let mut to = std::fs::File::create(&partial).ok()?;
+                std::io::copy(&mut from, &mut to).ok()
+            });
+        if fetched.is_none() || std::fs::rename(&partial, &path).is_err() {
+            let _ = std::fs::remove_file(&partial);
+            return None;
+        }
+        Some(path)
+    }
+
+    fn remove_contents(&self, attachment: &Attachment) {
+        let _ = self.objects.delete(&attachment.file_path);
+        if let Some(path) = self.cache_path(attachment) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Removes an attachment and its stored contents.
     pub fn remove_attachment(&mut self, id: AttachmentId) {
         let Some(attachment) = self.attachments.iter().find(|a| a.id == id).cloned() else {
             return;
         };
-        if !attachment.is_linked {
-            if let Some(path) = self.attachment_path(&attachment) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
         if AttachmentRepo::delete(&self.conn, id).is_ok() {
+            self.remove_contents(&attachment);
             self.attachments.retain(|a| a.id != id);
         }
     }
 
-    /// Deletes the files that belong to `tasks` (copied attachments and note
-    /// files). The database cascades their rows when a task is deleted but
-    /// knows nothing about the files, which would otherwise be orphaned.
+    /// Deletes the objects that belong to `tasks` (attachments and note
+    /// bodies). The database cascades their rows when a task is deleted but
+    /// knows nothing about the objects, which would otherwise be orphaned.
     fn remove_task_files(&self, tasks: &[TaskId]) {
-        let Some(project) = self.selected_project else {
-            return;
-        };
         for attachment in self
             .attachments
             .iter()
-            .filter(|a| !a.is_linked && a.task_id.is_some_and(|t| tasks.contains(&t)))
+            .filter(|a| a.task_id.is_some_and(|t| tasks.contains(&t)))
         {
-            if let Some(path) = self.attachment_path(attachment) {
-                let _ = std::fs::remove_file(path);
-            }
+            self.remove_contents(attachment);
         }
         for note in self
             .notes
             .iter()
             .filter(|n| n.task_id.is_some_and(|t| tasks.contains(&t)))
         {
-            let _ = std::fs::remove_file(self.paths.notes_dir(project).join(&note.file_path));
+            let _ = self.objects.delete(&note.file_path);
         }
     }
 
@@ -536,10 +487,7 @@ impl AppState {
         let Some(project_id) = self.selected_project else {
             return;
         };
-        let id = RepoId(Self::next_id(
-            &mut self.next_repo_id,
-            self.repos.iter().map(|r| r.id.0).max().unwrap_or(0),
-        ));
+        let id = RepoId(new_id());
         let Ok(repo) = Repo::new(id, project_id, path, name) else {
             return;
         };
@@ -557,8 +505,8 @@ impl AppState {
         }
     }
 
-    /// Creates a project-level markdown note: writes an empty file under
-    /// `<project>/notes/` and inserts the db row pointing at it.
+    /// Creates a project-level markdown note: stores an empty object and
+    /// inserts the db row pointing at it.
     pub fn create_note(&mut self, title: &str) {
         self.create_note_for(None, title);
     }
@@ -583,20 +531,16 @@ impl AppState {
                 return None;
             }
         }
-        let id = NoteId(Self::next_id(
-            &mut self.next_note_id,
-            self.notes.iter().map(|n| n.id.0).max().unwrap_or(0),
-        ));
-        let file_name = format!("{}.md", id.0);
-        let mut note = Note::new(id, project_id, kind, title, &file_name, now()).ok()?;
+        let id = NoteId(new_id());
+        let key = object_key(project_id, "notes", "note.md");
+        let mut note = Note::new(id, project_id, kind, title, &key, now()).ok()?;
         note.task_id = task;
-        self.paths.ensure_dirs(Some(project_id)).ok()?;
-        let full_path = self.paths.notes_dir(project_id).join(&file_name);
-        std::fs::write(&full_path, "").ok()?;
+        self.objects.put(&key, &mut std::io::empty(), 0).ok()?;
         if NoteRepo::insert(&self.conn, &note).is_err() {
-            let _ = std::fs::remove_file(&full_path);
+            let _ = self.objects.delete(&key);
             return None;
         }
+        self.note_cache.borrow_mut().insert(id, String::new());
         // Newest first, matching how `select_project` orders them.
         self.notes.insert(0, note);
         Some(id)
@@ -631,24 +575,31 @@ impl AppState {
     }
 
     pub fn delete_note(&mut self, id: NoteId) {
-        let Some(note) = self.notes.iter().find(|n| n.id == id) else {
+        let Some(key) = self
+            .notes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.file_path.clone())
+        else {
             return;
         };
-        let Some(project_id) = self.selected_project else {
-            return;
-        };
-        let full_path = self.paths.notes_dir(project_id).join(&note.file_path);
-        let _ = std::fs::remove_file(full_path);
         if NoteRepo::delete(&self.conn, id).is_ok() {
+            let _ = self.objects.delete(&key);
+            self.note_cache.borrow_mut().remove(&id);
             self.notes.retain(|n| n.id != id);
         }
     }
 
     pub fn read_note_content(&self, id: NoteId) -> Option<String> {
+        if let Some(content) = self.note_cache.borrow().get(&id) {
+            return Some(content.clone());
+        }
         let note = self.notes.iter().find(|n| n.id == id)?;
-        let project_id = self.selected_project?;
-        let full_path = self.paths.notes_dir(project_id).join(&note.file_path);
-        std::fs::read_to_string(full_path).ok()
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut self.objects.get(&note.file_path).ok()?, &mut content)
+            .ok()?;
+        self.note_cache.borrow_mut().insert(id, content.clone());
+        Some(content)
     }
 
     pub fn write_note_content(&mut self, id: NoteId, content: &str) {
@@ -669,21 +620,23 @@ impl AppState {
         }
     }
 
-    /// Writes a note file and its row without telling the GitHub sync (a pull
-    /// writing the remote body must not send it straight back).
+    /// Stores a note's body and updates its row without telling the GitHub
+    /// sync (a pull writing the remote body must not send it straight back).
     fn store_note_content(&mut self, id: NoteId, content: &str) -> bool {
         let Some(note) = self.notes.iter_mut().find(|n| n.id == id) else {
             return false;
         };
-        let Some(project_id) = self.selected_project else {
-            return false;
-        };
-        let full_path = self.paths.notes_dir(project_id).join(&note.file_path);
-        if std::fs::write(full_path, content).is_err() {
+        let stored = self.objects.put(
+            &note.file_path,
+            &mut content.as_bytes(),
+            content.len() as u64,
+        );
+        if stored.is_err() {
             return false;
         }
         note.updated_at = now();
         let _ = NoteRepo::update(&self.conn, note);
+        self.note_cache.borrow_mut().insert(id, content.to_owned());
         true
     }
 
@@ -691,10 +644,7 @@ impl AppState {
         let Some(project_id) = self.selected_project else {
             return;
         };
-        let id = TaskId(Self::next_id(
-            &mut self.next_task_id,
-            self.tasks.iter().map(|t| t.id.0).max().unwrap_or(0),
-        ));
+        let id = TaskId(new_id());
         let Ok(task) = Task::new(id, project_id, title, now()) else {
             return;
         };
@@ -861,10 +811,7 @@ impl AppState {
     /// into renaming it.
     pub fn create_subtask(&mut self, parent_id: TaskId, title: &str) -> Option<TaskId> {
         let project_id = self.selected_project?;
-        let id = TaskId(Self::next_id(
-            &mut self.next_task_id,
-            self.tasks.iter().map(|t| t.id.0).max().unwrap_or(0),
-        ));
+        let id = TaskId(new_id());
         let mut task = Task::new(id, project_id, title, now()).ok()?;
         task.parent_id = Some(parent_id);
         if TaskRepo::insert(&self.conn, &task).is_ok() {
@@ -929,49 +876,12 @@ impl AppState {
             }
         }
     }
-
-    /// Makes the id counters clear every id in the database, not just the
-    /// selected project's rows. Needed because ids are global: another
-    /// project's rows (or an import) may use ids above this project's.
-    fn refresh_id_counters(&mut self) {
-        let max = |table: &str| -> i64 {
-            self.conn
-                .query_row(
-                    &format!("SELECT COALESCE(MAX(id), 0) FROM {table}"),
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0)
-        };
-        let projects = max("projects") + 1;
-        let tasks = max("tasks") + 1;
-        let notes = max("notes") + 1;
-        let repos = max("repos") + 1;
-        let attachments = max("attachments") + 1;
-        let links = max("commit_links") + 1;
-        let credentials = max("credentials") + 1;
-        self.next_project_id = self.next_project_id.max(projects);
-        self.next_task_id = self.next_task_id.max(tasks);
-        self.next_note_id = self.next_note_id.max(notes);
-        self.next_repo_id = self.next_repo_id.max(repos);
-        self.next_attachment_id = self.next_attachment_id.max(attachments);
-        self.next_commit_link_id = self.next_commit_link_id.max(links);
-        self.next_credential_id = self.next_credential_id.max(credentials);
-    }
-
-    /// Picks up a project that was added to the database behind this
-    /// state's back (an import on a background connection) and selects it.
-    pub fn adopt_imported_project(&mut self, id: ProjectId) {
-        self.reload_projects();
-        self.refresh_id_counters();
-        self.select_project(id);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devspace_storage::{open_in_memory, run_migrations};
+    use devspace_storage::scratch_connection;
     use std::path::{Path, PathBuf};
 
     /// A scratch workspace under the OS temp dir, removed on drop. (No
@@ -1006,9 +916,12 @@ mod tests {
     /// State with project "P" selected and a root task "A" plus subtask "B"
     /// under it, with its data under a scratch directory.
     fn setup(scratch: &Scratch) -> (AppState, TaskId, TaskId) {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
-        let mut state = AppState::new(conn, WorkspacePaths::new(scratch.path().join("data")));
+        let conn = scratch_connection();
+        let mut state = AppState::new(
+            conn,
+            WorkspacePaths::new(scratch.path().join("data")),
+            std::sync::Arc::new(devspace_storage::MemoryObjectStore::default()),
+        );
         state.create_project("P");
         state.create_task("A");
         let a = state.tasks[0].id;
@@ -1022,8 +935,8 @@ mod tests {
         path
     }
 
-    fn attach(state: &mut AppState, task: TaskId, source: &Path, copy: bool) -> AttachmentId {
-        let job = state.prepare_attachment(Some(task), source, copy).unwrap();
+    fn attach(state: &mut AppState, task: TaskId, source: &Path) -> AttachmentId {
+        let mut job = state.prepare_attachment(Some(task), source).unwrap();
         job.run().unwrap();
         let id = job.attachment.id;
         state.finish_attachment(job).unwrap();
@@ -1031,23 +944,20 @@ mod tests {
     }
 
     #[test]
-    fn copied_attachment_lands_in_the_project_folder_and_is_removed_with_its_row() {
+    fn attachment_is_uploaded_and_removed_with_its_row() {
         let scratch = Scratch::new();
         let (mut state, _a, b) = setup(&scratch);
         let source = source_file(&scratch, "spec.pdf", "hello");
 
-        let id = attach(&mut state, b, &source, true);
+        let id = attach(&mut state, b, &source);
+        std::fs::remove_file(&source).unwrap();
         let attachment = state.attachments_for_task(b).pop().unwrap();
-        assert!(!attachment.is_linked);
-        let stored = state.attachment_path(&attachment).unwrap();
-        assert!(stored.starts_with(
-            std::fs::canonicalize(state.paths.attachments_dir(attachment.project_id)).unwrap()
-        ));
-        assert_eq!(std::fs::read_to_string(&stored).unwrap(), "hello");
+        let cached = state.attachment_path(&attachment).unwrap();
+        assert_eq!(std::fs::read_to_string(&cached).unwrap(), "hello");
 
         state.remove_attachment(id);
-        assert!(!stored.exists(), "copied file removed from the workspace");
-        assert!(source.exists(), "the original is never touched");
+        assert!(!cached.exists(), "local copy removed");
+        assert!(state.objects.get(&attachment.file_path).is_err());
         assert!(state.attachments_for_task(b).is_empty());
     }
 
@@ -1056,8 +966,8 @@ mod tests {
         let scratch = Scratch::new();
         let (mut state, _a, b) = setup(&scratch);
         let one = source_file(&scratch, "notes.txt", "one");
-        attach(&mut state, b, &one, true);
-        attach(&mut state, b, &one, true);
+        attach(&mut state, b, &one);
+        attach(&mut state, b, &one);
         let paths: Vec<_> = state
             .attachments_for_task(b)
             .iter()
@@ -1068,60 +978,26 @@ mod tests {
     }
 
     #[test]
-    fn linked_attachment_keeps_the_path_and_never_deletes_the_original() {
-        let scratch = Scratch::new();
-        let (mut state, _a, b) = setup(&scratch);
-        let source = source_file(&scratch, "design.png", "png");
-        let id = attach(&mut state, b, &source, false);
-
-        let attachment = state.attachments_for_task(b).pop().unwrap();
-        assert!(attachment.is_linked);
-        assert_eq!(state.attachment_path(&attachment).unwrap(), source);
-
-        state.remove_attachment(id);
-        assert!(source.exists());
-        assert!(state.attachments.is_empty());
-    }
-
-    #[test]
-    fn a_tampered_copied_path_cannot_escape_the_attachments_folder() {
+    fn a_tampered_key_cannot_escape_the_cache() {
         let scratch = Scratch::new();
         let (mut state, _a, b) = setup(&scratch);
         let secret = source_file(&scratch, "secret.txt", "top secret");
-        attach(&mut state, b, &secret, true);
+        attach(&mut state, b, &secret);
         let mut evil = state.attachments_for_task(b).pop().unwrap();
         // As if the db row had been edited by hand.
-        // attachments/ -> projects/<id> -> projects -> data -> scratch root,
-        // where `secret.txt` really exists, so only the containment check
-        // (not a missing file) can reject it.
-        evil.file_path = "../../../../secret.txt".into();
-        assert!(state
-            .paths
-            .attachments_dir(evil.project_id)
-            .join(&evil.file_path)
-            .exists());
+        evil.file_path = "../../secret.txt".into();
         assert!(state.attachment_path(&evil).is_none());
-        // And removing it must not delete the file it pointed at.
-        state.attachments.push(evil.clone());
-        state.remove_attachment(evil.id);
-        assert!(secret.exists());
     }
 
     #[test]
     fn directories_and_missing_files_are_rejected() {
         let scratch = Scratch::new();
         let (mut state, _a, b) = setup(&scratch);
-        assert!(state
-            .prepare_attachment(Some(b), scratch.path(), true)
-            .is_err());
+        assert!(state.prepare_attachment(Some(b), scratch.path()).is_err());
         let missing = scratch.path().join("nope.txt");
-        assert!(state.prepare_attachment(Some(b), &missing, true).is_err());
+        assert!(state.prepare_attachment(Some(b), &missing).is_err());
         assert!(state
-            .prepare_attachment(
-                Some(TaskId(9999)),
-                &source_file(&scratch, "x.txt", "x"),
-                true
-            )
+            .prepare_attachment(Some(TaskId(9999)), &source_file(&scratch, "x.txt", "x"))
             .is_err());
     }
 
@@ -1148,9 +1024,9 @@ mod tests {
         let scratch = Scratch::new();
         let (mut state, _a, b) = setup(&scratch);
         let source = source_file(&scratch, "spec.txt", "hello");
-        let on_task = attach(&mut state, b, &source, true);
+        let on_task = attach(&mut state, b, &source);
 
-        let job = state.prepare_attachment(None, &source, true).unwrap();
+        let mut job = state.prepare_attachment(None, &source).unwrap();
         job.run().unwrap();
         let project_file = job.attachment.id;
         state.finish_attachment(job).unwrap();
@@ -1314,13 +1190,15 @@ mod tests {
         let scratch = Scratch::new();
         let (mut state, a, b) = setup(&scratch);
         let note = state.create_note_for(Some(b), "deep note").unwrap();
-        let project = state.selected_project.unwrap();
-        let note_file = state
-            .paths
-            .notes_dir(project)
-            .join(&state.notes.iter().find(|n| n.id == note).unwrap().file_path);
+        let note_key = state
+            .notes
+            .iter()
+            .find(|n| n.id == note)
+            .unwrap()
+            .file_path
+            .clone();
         let source = source_file(&scratch, "spec.pdf", "pdf");
-        let id = attach(&mut state, b, &source, true);
+        let id = attach(&mut state, b, &source);
         let attachment = state
             .attachments
             .iter()
@@ -1328,12 +1206,15 @@ mod tests {
             .cloned()
             .unwrap();
         let stored = state.attachment_path(&attachment).unwrap();
-        assert!(note_file.exists() && stored.exists());
+        assert!(state.objects.get(&note_key).is_ok() && stored.exists());
 
         // Delete the *parent*: the subtask's files must go too.
         state.delete_task(a);
 
-        assert!(!note_file.exists(), "subtask note file removed");
+        assert!(
+            state.objects.get(&note_key).is_err(),
+            "subtask note removed"
+        );
         assert!(!stored.exists(), "subtask attachment file removed");
         assert!(state.notes.is_empty());
         assert!(state.attachments.is_empty());

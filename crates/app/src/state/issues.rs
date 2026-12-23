@@ -8,6 +8,7 @@ use devspace_core::{
     parent_changes, plan_pull, status_from_remote, tags_from_labels, IssueLink, NoteId, NoteKind,
     RemoteIssue, RepoId, Task, TaskId,
 };
+use devspace_storage::new_id;
 use devspace_storage::{IssueLinkRepo, TaskRepo};
 
 /// What was edited on a linked task since it was last sent to GitHub.
@@ -172,10 +173,7 @@ impl AppState {
         // New tasks first, so their ids exist for the parent pass.
         let mut bodies: Vec<(TaskId, String)> = Vec::new();
         for issue in &plan.creates {
-            let id = TaskId(Self::next_id(
-                &mut self.next_task_id,
-                self.tasks.iter().map(|t| t.id.0).max().unwrap_or(0),
-            ));
+            let id = TaskId(new_id());
             let Ok(mut task) = Task::new(id, project, issue.title.trim(), now()) else {
                 continue;
             };
@@ -284,7 +282,7 @@ impl AppState {
 mod tests {
     use super::*;
     use devspace_core::TaskStatus;
-    use devspace_storage::{open_in_memory, run_migrations, WorkspacePaths};
+    use devspace_storage::{scratch_connection, WorkspacePaths};
 
     fn setup() -> (AppState, std::path::PathBuf, RepoId) {
         let dir = std::env::temp_dir().join(format!(
@@ -296,9 +294,12 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
-        let mut state = AppState::new(conn, WorkspacePaths::new(dir.join("data")));
+        let conn = scratch_connection();
+        let mut state = AppState::new(
+            conn,
+            WorkspacePaths::new(dir.join("data")),
+            std::sync::Arc::new(devspace_storage::MemoryObjectStore::default()),
+        );
         state.create_project("P");
         state.link_repo("/not/a/real/repo", "repo");
         let repo = state.repos[0].id;

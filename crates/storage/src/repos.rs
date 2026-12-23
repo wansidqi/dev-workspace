@@ -1,5 +1,5 @@
+use crate::db::{params, Connection, Row};
 use devspace_core::{ProjectId, Repo, RepoId};
-use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::StorageError;
 
@@ -7,33 +7,33 @@ pub struct RepoRepo;
 
 impl RepoRepo {
     pub fn insert(conn: &Connection, repo: &Repo) -> Result<(), StorageError> {
-        conn.execute(
-            "INSERT INTO repos (id, project_id, path, name) VALUES (?1, ?2, ?3, ?4)",
-            params![repo.id.0, repo.project_id.0, repo.path, repo.name],
-        )?;
-        Ok(())
+        conn.transaction(|| {
+            conn.execute(
+                "INSERT INTO repos (id, project_id, name) VALUES (?1, ?2, ?3)",
+                params![repo.id.0, repo.project_id.0, repo.name],
+            )?;
+            conn.execute(
+                "INSERT INTO repo_paths (repo_id, machine_id, path) VALUES (?1, ?2, ?3)",
+                params![repo.id.0, conn.machine_id(), repo.path],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get(conn: &Connection, id: RepoId) -> Result<Option<Repo>, StorageError> {
-        conn.query_row(
-            "SELECT id, project_id, path, name FROM repos WHERE id = ?1",
-            params![id.0],
+        conn.query_opt(
+            "SELECT r.id, r.project_id, COALESCE(p.path, ''), r.name FROM repos r LEFT JOIN repo_paths p ON p.repo_id = r.id AND p.machine_id = ?2 WHERE r.id = ?1",
+            params![id.0, conn.machine_id()],
             Self::from_row,
         )
-        .optional()
-        .map_err(StorageError::from)
     }
 
     pub fn list_for_project(
         conn: &Connection,
         project_id: ProjectId,
     ) -> Result<Vec<Repo>, StorageError> {
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, path, name FROM repos WHERE project_id = ?1 ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![project_id.0], Self::from_row)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        let rows = conn.query("SELECT r.id, r.project_id, COALESCE(p.path, ''), r.name FROM repos r LEFT JOIN repo_paths p ON p.repo_id = r.id AND p.machine_id = ?2 WHERE r.project_id = ?1 ORDER BY r.id", params![project_id.0, conn.machine_id()], Self::from_row)?;
+        Ok(rows)
     }
 
     pub fn delete(conn: &Connection, id: RepoId) -> Result<(), StorageError> {
@@ -41,7 +41,7 @@ impl RepoRepo {
         Ok(())
     }
 
-    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Repo> {
+    fn from_row(row: &Row) -> Result<Repo, StorageError> {
         Ok(Repo {
             id: RepoId(row.get(0)?),
             project_id: ProjectId(row.get(1)?),
@@ -54,12 +54,11 @@ impl RepoRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{migrations::run_migrations, open_in_memory, projects::ProjectRepo};
+    use crate::{projects::ProjectRepo, scratch_connection};
     use devspace_core::Project;
 
     fn setup() -> Connection {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         let project = Project::new(ProjectId(1), "P", 0).unwrap();
         ProjectRepo::insert(&conn, &project).unwrap();
         conn

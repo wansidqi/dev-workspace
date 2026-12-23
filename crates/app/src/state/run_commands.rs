@@ -3,6 +3,7 @@
 
 use super::AppState;
 use devspace_core::{ProjectId, RunCommand, RunCommandId};
+use devspace_storage::new_id;
 use devspace_storage::RunCommandRepo;
 use std::path::PathBuf;
 
@@ -16,9 +17,6 @@ impl AppState {
         };
         self.run_commands =
             RunCommandRepo::list_for_project(&self.conn, project).unwrap_or_default();
-        if let Some(max) = self.run_commands.iter().map(|c| c.id.0).max() {
-            self.next_run_command_id = self.next_run_command_id.max(max + 1);
-        }
     }
 
     /// Builds a validated command: name and command text are trimmed (the
@@ -46,10 +44,7 @@ impl AppState {
         cwd: &str,
     ) -> Result<RunCommandId, String> {
         let project = self.selected_project.ok_or("no project selected")?;
-        let id = RunCommandId(Self::next_id(
-            &mut self.next_run_command_id,
-            self.run_commands.iter().map(|c| c.id.0).max().unwrap_or(0),
-        ));
+        let id = RunCommandId(new_id());
         let cmd = Self::build_run_command(id, project, name, command, cwd)?;
         RunCommandRepo::insert(&self.conn, &cmd).map_err(|e| e.to_string())?;
         self.run_commands.push(cmd);
@@ -105,15 +100,18 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devspace_storage::{open_in_memory, run_migrations, WorkspacePaths};
+    use devspace_storage::{scratch_connection, WorkspacePaths};
 
     fn state() -> AppState {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         // Run commands never touch the workspace files, so this path is
         // never created.
         let root = std::env::temp_dir().join("devspace-run-commands-test-unused");
-        let mut state = AppState::new(conn, WorkspacePaths::new(root));
+        let mut state = AppState::new(
+            conn,
+            WorkspacePaths::new(root),
+            std::sync::Arc::new(devspace_storage::MemoryObjectStore::default()),
+        );
         state.create_project("P");
         state
     }

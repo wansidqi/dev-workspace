@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 
-use crate::StorageError;
+use rusqlite::Error as StorageError;
 
 /// Each migration is a numbered, immutable step. Never edit an applied
 /// migration in place (CLAUDE.md storage rules) — append a new one instead.
@@ -322,44 +322,14 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Like [`run_migrations`], but first snapshots an existing database that is
-/// behind this build into `backup_dir` (`VACUUM INTO`, so the WAL is
-/// included): a migration may rewrite user data, and an upgrade should be
-/// undoable. Fresh databases are not backed up. Returns the backup path.
-pub fn run_migrations_with_backup(
-    conn: &mut Connection,
-    backup_dir: &std::path::Path,
-) -> Result<Option<std::path::PathBuf>, StorageError> {
-    let has_table: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
-        [],
-        |row| row.get(0),
-    )?;
-    let mut backup = None;
-    if has_table && has_pending_migrations(conn)? {
-        let from: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |r| r.get(0),
-        )?;
-        std::fs::create_dir_all(backup_dir)?;
-        let path = backup_dir.join(format!(
-            "app-before-v{}-from-v{from}.db",
-            latest_migration_version()
-        ));
-        if !path.exists() {
-            conn.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])?;
-            backup = Some(path);
-        }
-    }
-    run_migrations(conn)?;
-    Ok(backup)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::open_in_memory;
+    fn open_in_memory() -> rusqlite::Result<Connection> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Ok(conn)
+    }
 
     #[test]
     fn running_migrations_twice_is_a_no_op() {
@@ -508,37 +478,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
             .unwrap();
         assert_eq!(again, 5);
-    }
-
-    #[test]
-    fn a_backup_is_taken_only_when_an_existing_database_is_upgraded() {
-        let dir = std::env::temp_dir().join(format!("devspace-mig-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let mut fresh = open_in_memory().unwrap();
-        assert_eq!(run_migrations_with_backup(&mut fresh, &dir).unwrap(), None);
-
-        let mut old = v5_database_with_notes();
-        let backup = run_migrations_with_backup(&mut old, &dir)
-            .unwrap()
-            .expect("an old database is backed up first");
-        let copy = Connection::open(&backup).unwrap();
-        let notes_on_tasks: i64 = copy
-            .query_row(
-                "SELECT COUNT(*) FROM notes WHERE task_id IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(notes_on_tasks, 3, "the backup predates the conversion");
-        let tasks_in_copy: i64 = copy
-            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(tasks_in_copy, 2);
-
-        assert_eq!(run_migrations_with_backup(&mut old, &dir).unwrap(), None);
-        drop(copy);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

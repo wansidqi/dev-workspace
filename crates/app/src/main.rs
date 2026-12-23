@@ -54,12 +54,12 @@ mod ui;
 mod workspace_tools;
 
 use crate::theme::TypeScale;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use changes_view::ChangesView;
 use commit_browser::CommitBrowser;
 use credentials_panel::CredentialsPanel;
 use devspace_core::{NoteId, ProjectId, Task, TaskId, TaskStatus};
-use devspace_storage::WorkspacePaths;
+use devspace_storage::{Storage, WorkspacePaths};
 use docs_panel::DocsPanel;
 use gpui::{
     actions, div, prelude::*, px, size, App, Bounds, Context, Entity, KeyBinding,
@@ -1080,26 +1080,26 @@ impl Render for Root {
     }
 }
 
-fn init_data() -> Result<(WorkspacePaths, rusqlite::Connection)> {
+fn init_data() -> Result<(WorkspacePaths, Storage, devspace_storage::Connection)> {
     let paths = qa::data_dir()
         .map(WorkspacePaths::new)
         .or_else(WorkspacePaths::from_os_data_dir)
         .ok_or_else(|| anyhow::anyhow!("could not resolve OS data directory"))?;
     paths.ensure_dirs(None)?;
 
-    let mut conn = devspace_storage::open_connection(&paths.database_file())?;
-    // An upgrade that rewrites data is preceded by a snapshot in `backups/`.
-    if let Some(backup) =
-        devspace_storage::run_migrations_with_backup(&mut conn, &paths.backups_dir())?
-    {
-        tracing::info!("database backed up before upgrade: {}", backup.display());
-    }
-    Ok((paths, conn))
+    let storage = Storage::load(paths.root())
+        .context("could not set up storage (is object storage running?)")?;
+    let conn = storage
+        .connect()
+        .context("could not connect to MySQL (is it running?)")?;
+    devspace_storage::run_migrations(&conn)?;
+    devspace_storage::register_machine(&conn, "devspace")?;
+    Ok((paths, storage, conn))
 }
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let (paths, conn) = init_data()?;
+    let (paths, storage, conn) = init_data()?;
 
     gpui_platform::application().run(move |cx: &mut App| {
         theme::install_fonts(cx);
@@ -1129,7 +1129,11 @@ fn main() -> Result<()> {
 
         let (width, height) = qa::window_size().unwrap_or((1000.0, 640.0));
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
-        let state = cx.new(|_| AppState::new(conn, paths.clone()));
+        let state = cx.new(|_| {
+            let mut state = AppState::new(conn, paths.clone(), storage.objects.clone());
+            state.storage = Some(storage);
+            state
+        });
 
         // Restore last project / task / terminal visibility. Stale ids fall
         // back to the defaults silently (see settings::restore_selection).

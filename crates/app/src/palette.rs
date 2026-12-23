@@ -10,12 +10,11 @@
 //! `main.rs` so the palette stays one self-contained module.
 
 use crate::theme::TypeScale;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use devspace_core::{NoteId, ProjectId, Repo};
 use devspace_git::RepoCommit;
-use devspace_storage::{NoteHit, NoteRepo, NoteTextHit, TaskHit, TaskRepo, WorkspacePaths};
+use devspace_storage::{NoteHit, NoteRepo, NoteTextHit, Storage, TaskHit, TaskRepo};
 use gpui::{
     div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     ScrollHandle, SharedString, Window,
@@ -57,30 +56,30 @@ struct SearchResults {
 /// Most note-text rows fetched per search; the group shows fewer.
 const NOTE_TEXT_LIMIT: usize = 12;
 
-/// Runs the I/O half of a search. Opens its own SQLite connection because
-/// the app's connection belongs to `AppState` on the UI thread.
-fn run_search(
-    db: PathBuf,
-    paths: WorkspacePaths,
-    repos: Vec<Repo>,
-    query: String,
-) -> SearchResults {
+/// Runs the I/O half of a search. Opens its own connection because the app's
+/// connection belongs to `AppState` on the UI thread.
+fn run_search(storage: Option<Storage>, repos: Vec<Repo>, query: String) -> SearchResults {
     let blank = query.trim().is_empty();
     let limit = if blank { 5 } else { CANDIDATES };
-    let (tasks, notes, note_text) = match devspace_storage::open_connection(&db) {
-        Ok(conn) => {
+    let (tasks, notes, note_text) = match storage.and_then(|s| s.connect().ok().map(|c| (c, s))) {
+        Some((conn, storage)) => {
             let notes = NoteRepo::search_titles(&conn, &query, limit).unwrap_or_default();
             let skip: Vec<NoteId> = notes.iter().map(|n| n.note_id).collect();
-            let note_text =
-                NoteRepo::search_contents(&conn, &paths, &query, &skip, NOTE_TEXT_LIMIT)
-                    .unwrap_or_default();
+            let note_text = NoteRepo::search_contents(
+                &conn,
+                storage.objects.as_ref(),
+                &query,
+                &skip,
+                NOTE_TEXT_LIMIT,
+            )
+            .unwrap_or_default();
             (
                 TaskRepo::search_titles(&conn, &query, limit).unwrap_or_default(),
                 notes,
                 note_text,
             )
         }
-        Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new(), Vec::new()),
     };
     let commits = if blank || repos.is_empty() {
         Vec::new()
@@ -172,9 +171,9 @@ impl CommandPalette {
         self.epoch += 1;
         let epoch = self.epoch;
         let query = self.typed.clone();
-        let (paths, repos) = {
+        let (storage, repos) = {
             let state = self.state.read(cx);
-            (state.workspace_paths().clone(), state.repos.clone())
+            (state.storage.clone(), state.repos.clone())
         };
         let debounce = if query.trim().is_empty() {
             Duration::ZERO
@@ -192,7 +191,7 @@ impl CommandPalette {
             }
             let results = cx
                 .background_executor()
-                .spawn(async move { run_search(paths.database_file(), paths, repos, query) })
+                .spawn(async move { run_search(storage, repos, query) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.epoch != epoch {

@@ -19,6 +19,6 @@ The vault keeps a project's passwords, tokens and keys, encrypted. Open it from 
 
 ## Good to know
 
-- Credentials are not part of a project export. A workspace backup includes them, but they are unreadable without the keychain key of the computer that made them. See [Settings and data](topic:settings).
+- The database holds only the encrypted form. A second computer cannot read your secrets without the vault key from the first one's keychain, and copying it is not built yet. Do not add credentials there before the key is copied. See [Settings and data](topic:settings).
 - A secret can be up to 32 KiB and a label up to 100 characters.
 - Injecting a credential into a terminal as an environment variable is not available yet.

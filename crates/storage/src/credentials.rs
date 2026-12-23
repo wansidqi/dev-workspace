@@ -1,8 +1,8 @@
+use crate::db::{params, Connection};
 use devspace_core::{
     normalize_credential_field, normalize_credential_label, validate_credential_value,
     CredentialId, CredentialKind, CredentialMeta, ProjectId,
 };
-use rusqlite::{params, Connection, OptionalExtension};
 use zeroize::Zeroizing;
 
 use crate::vault::Vault;
@@ -81,22 +81,23 @@ impl CredentialRepo {
         conn: &Connection,
         project: ProjectId,
     ) -> Result<Vec<CredentialMeta>, StorageError> {
-        let mut stmt = conn.prepare(
+        let rows = conn.query(
             "SELECT id, project_id, label, kind, created_at, username, host
              FROM credentials WHERE project_id = ?1 ORDER BY created_at, id",
+            params![project.0],
+            |row| {
+                Ok(CredentialMeta {
+                    id: CredentialId(row.get(0)?),
+                    project_id: ProjectId(row.get(1)?),
+                    label: row.get(2)?,
+                    kind: str_to_kind(&row.get::<String>(3)?),
+                    created_at: row.get(4)?,
+                    username: row.get(5)?,
+                    host: row.get(6)?,
+                })
+            },
         )?;
-        let rows = stmt.query_map(params![project.0], |row| {
-            Ok(CredentialMeta {
-                id: CredentialId(row.get(0)?),
-                project_id: ProjectId(row.get(1)?),
-                label: row.get(2)?,
-                kind: str_to_kind(&row.get::<_, String>(3)?),
-                created_at: row.get(4)?,
-                username: row.get(5)?,
-                host: row.get(6)?,
-            })
-        })?;
-        rows.collect::<Result<_, _>>().map_err(StorageError::from)
+        Ok(rows)
     }
 
     /// Decrypts one secret. `None` when the credential does not exist. The
@@ -106,19 +107,17 @@ impl CredentialRepo {
         vault: &Vault,
         id: CredentialId,
     ) -> Result<Option<Zeroizing<String>>, StorageError> {
-        let row = conn
-            .query_row(
-                "SELECT project_id, nonce, ciphertext FROM credentials WHERE id = ?1",
-                params![id.0],
-                |row| {
-                    Ok((
-                        ProjectId(row.get(0)?),
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
+        let row = conn.query_opt(
+            "SELECT project_id, nonce, ciphertext FROM credentials WHERE id = ?1",
+            params![id.0],
+            |row| {
+                Ok((
+                    ProjectId(row.get(0)?),
+                    row.get::<Vec<u8>>(1)?,
+                    row.get::<Vec<u8>>(2)?,
+                ))
+            },
+        )?;
         let Some((project, nonce, ciphertext)) = row else {
             return Ok(None);
         };
@@ -142,13 +141,11 @@ impl CredentialRepo {
         value: &str,
     ) -> Result<bool, StorageError> {
         validate_credential_value(value).map_err(domain)?;
-        let project: Option<i64> = conn
-            .query_row(
-                "SELECT project_id FROM credentials WHERE id = ?1",
-                params![id.0],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let project: Option<i64> = conn.query_opt(
+            "SELECT project_id FROM credentials WHERE id = ?1",
+            params![id.0],
+            |row| row.get(0),
+        )?;
         let Some(project) = project else {
             return Ok(false);
         };
@@ -199,13 +196,12 @@ impl CredentialRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch_connection;
     use crate::vault::MemoryKeyStore;
-    use crate::{open_in_memory, run_migrations};
     use devspace_core::Project;
 
     fn setup() -> (Connection, Vault) {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         for id in [1, 2] {
             let project = Project::new(devspace_core::ProjectId(id), format!("P{id}"), 0).unwrap();
             crate::ProjectRepo::insert(&conn, &project).unwrap();
@@ -319,9 +315,8 @@ mod tests {
 
         // Copy row 1's sealed data over row 2: the binding no longer matches.
         conn.execute(
-            "UPDATE credentials SET nonce = (SELECT nonce FROM credentials WHERE id = 1),
-                                    ciphertext = (SELECT ciphertext FROM credentials WHERE id = 1)
-             WHERE id = 2",
+            "UPDATE credentials a JOIN credentials b ON b.id = 1
+             SET a.nonce = b.nonce, a.ciphertext = b.ciphertext WHERE a.id = 2",
             [],
         )
         .unwrap();

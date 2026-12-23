@@ -4,8 +4,8 @@
 //! all non-archived projects, bounded result count) stay in one place. No
 //! schema changes: it only reads `tasks`, `notes` and `projects`.
 
+use crate::db::Connection;
 use devspace_core::{NoteId, ProjectId, TaskId};
-use rusqlite::{params_from_iter, types::Value, Connection};
 
 use crate::{notes::NoteRepo, tasks::TaskRepo, StorageError};
 
@@ -64,17 +64,17 @@ fn patterns(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Builds `AND col LIKE ?N ESCAPE '\'` clauses (placeholders only; the user
+/// Builds `AND col LIKE ?N` clauses (backslash is MySQL's escape) (placeholders only; the user
 /// text is always bound, never spliced into the SQL).
 fn like_clauses(column: &str, count: usize) -> String {
     (0..count)
-        .map(|i| format!(" AND {column} LIKE ?{} ESCAPE '{ESCAPE}'", i + 1))
+        .map(|i| format!(" AND {column} LIKE ?{}", i + 1))
         .collect()
 }
 
-fn bind(pats: Vec<String>, limit: usize) -> Vec<Value> {
-    let mut values: Vec<Value> = pats.into_iter().map(Value::Text).collect();
-    values.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+fn bind(pats: Vec<String>, limit: usize) -> Vec<mysql::Value> {
+    let mut values: Vec<mysql::Value> = pats.into_iter().map(Into::into).collect();
+    values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
     values
 }
 
@@ -96,8 +96,8 @@ impl TaskRepo {
             like_clauses("t.title", pats.len()),
             pats.len() + 1
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind(pats, limit)), |row| {
+
+        let rows = conn.query(&sql, bind(pats, limit), |row| {
             Ok(TaskHit {
                 task_id: TaskId(row.get(0)?),
                 project_id: ProjectId(row.get(1)?),
@@ -105,8 +105,7 @@ impl TaskRepo {
                 title: row.get(3)?,
             })
         })?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        Ok(rows)
     }
 }
 
@@ -129,30 +128,28 @@ impl NoteRepo {
             like_clauses("n.title", pats.len()),
             pats.len() + 1
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind(pats, limit)), |row| {
+
+        let rows = conn.query(&sql, bind(pats, limit), |row| {
             Ok(NoteHit {
                 note_id: NoteId(row.get(0)?),
                 project_id: ProjectId(row.get(1)?),
                 project_name: row.get(2)?,
-                task_id: row.get::<_, Option<i64>>(3)?.map(TaskId),
+                task_id: row.get::<Option<i64>>(3)?.map(TaskId),
                 title: row.get(4)?,
             })
         })?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        Ok(rows)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{migrations::run_migrations, open_in_memory, projects::ProjectRepo};
+    use crate::{projects::ProjectRepo, scratch_connection};
     use devspace_core::{Note, NoteKind, Project, Task};
 
     fn setup() -> Connection {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         for (id, name) in [(1, "Alpha"), (2, "Beta")] {
             ProjectRepo::insert(&conn, &Project::new(ProjectId(id), name, 0).unwrap()).unwrap();
         }

@@ -532,10 +532,13 @@ mod tests {
 
     fn state_with_projects() -> (AppState, PathBuf) {
         let dir = scratch("state");
-        let mut conn = devspace_storage::open_in_memory().unwrap();
-        devspace_storage::run_migrations(&mut conn).unwrap();
+        let conn = devspace_storage::scratch_connection();
         let paths = devspace_storage::WorkspacePaths::new(dir.clone());
-        let mut state = AppState::new(conn, paths);
+        let mut state = AppState::new(
+            conn,
+            paths,
+            std::sync::Arc::new(devspace_storage::MemoryObjectStore::default()),
+        );
         state.create_project("First");
         state.create_project("Second");
         state.create_task("only task");

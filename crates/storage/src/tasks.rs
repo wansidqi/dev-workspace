@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
+use crate::db::{is_duplicate, params, Connection, Row};
 use devspace_core::{normalize_tag, ProjectId, Task, TaskId, TaskPriority, TaskStatus};
-use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::StorageError;
 
@@ -9,8 +9,8 @@ pub struct TaskRepo;
 
 impl TaskRepo {
     pub fn insert(conn: &Connection, task: &Task) -> Result<(), StorageError> {
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
+        conn.transaction(|| {
+        conn.execute(
             "INSERT INTO tasks (id, project_id, parent_id, title, status, priority, due_at, branch, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
@@ -29,10 +29,10 @@ impl TaskRepo {
         // A task built in memory with tags keeps them (same transaction, so
         // a bad tag leaves no half-saved task).
         for tag in &task.tags {
-            Self::add_tag_in(&tx, task.id, tag)?;
+            Self::add_tag_in(conn, task.id, tag)?;
         }
-        tx.commit()?;
         Ok(())
+        })
     }
 
     /// Adds a tag to a task. The tag is normalized by `devspace-core`
@@ -44,16 +44,20 @@ impl TaskRepo {
 
     fn add_tag_in(conn: &Connection, task: TaskId, tag: &str) -> Result<bool, StorageError> {
         let tag = normalize_tag(tag).map_err(|e| StorageError::Domain(e.into()))?;
-        let added = conn.execute(
-            "INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?1, ?2)",
+        // Not INSERT IGNORE: that would also swallow an unknown task.
+        match conn.execute(
+            "INSERT INTO task_tags (task_id, tag) VALUES (?1, ?2)",
             params![task.0, tag],
-        )?;
-        Ok(added > 0)
+        ) {
+            Ok(_) => Ok(true),
+            Err(e) if is_duplicate(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Removes a tag from a task, ignoring case. Returns whether it existed.
     pub fn remove_tag(conn: &Connection, task: TaskId, tag: &str) -> Result<bool, StorageError> {
-        // The column is COLLATE NOCASE, so this matches any capitalisation.
+        // The column's collation ignores case, so this matches any capitalisation.
         let removed = conn.execute(
             "DELETE FROM task_tags WHERE task_id = ?1 AND tag = ?2",
             params![task.0, tag.trim()],
@@ -62,11 +66,12 @@ impl TaskRepo {
     }
 
     fn tags_for_task(conn: &Connection, task: TaskId) -> Result<Vec<String>, StorageError> {
-        let mut stmt = conn
-            .prepare("SELECT tag FROM task_tags WHERE task_id = ?1 ORDER BY tag COLLATE NOCASE")?;
-        let rows = stmt.query_map(params![task.0], |row| row.get::<_, String>(0))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        let rows = conn.query(
+            "SELECT tag FROM task_tags WHERE task_id = ?1 ORDER BY tag",
+            params![task.0],
+            |row| row.get::<String>(0),
+        )?;
+        Ok(rows)
     }
 
     pub fn update(conn: &Connection, task: &Task) -> Result<(), StorageError> {
@@ -90,13 +95,12 @@ impl TaskRepo {
 
     pub fn get(conn: &Connection, id: TaskId) -> Result<Option<Task>, StorageError> {
         let task = conn
-            .query_row(
+            .query_opt(
                 "SELECT id, project_id, parent_id, title, status, priority, due_at, branch, created_at, updated_at
                  FROM tasks WHERE id = ?1",
                 params![id.0],
                 Self::from_row,
-            )
-            .optional()?;
+            )?;
         match task {
             Some(mut task) => {
                 task.tags = Self::tags_for_task(conn, id)?;
@@ -110,26 +114,23 @@ impl TaskRepo {
         conn: &Connection,
         project_id: ProjectId,
     ) -> Result<Vec<Task>, StorageError> {
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, parent_id, title, status, priority, due_at, branch, created_at, updated_at
-             FROM tasks WHERE project_id = ?1 ORDER BY created_at",
-        )?;
-        let rows = stmt.query_map(params![project_id.0], Self::from_row)?;
-        let mut tasks = rows.collect::<Result<Vec<_>, _>>()?;
+        let rows = conn.query("SELECT id, project_id, parent_id, title, status, priority, due_at, branch, created_at, updated_at
+             FROM tasks WHERE project_id = ?1 ORDER BY created_at", params![project_id.0], Self::from_row)?;
+        let mut tasks = rows;
 
         // One query for every tag in the project rather than one per task.
         let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
-        let mut stmt = conn.prepare(
+
+        let pairs = conn.query(
             "SELECT g.task_id, g.tag FROM task_tags g
              JOIN tasks t ON t.id = g.task_id
              WHERE t.project_id = ?1
-             ORDER BY g.tag COLLATE NOCASE",
+             ORDER BY g.tag",
+            params![project_id.0],
+            |row| Ok((row.get::<i64>(0)?, row.get::<String>(1)?)),
         )?;
-        let pairs = stmt.query_map(params![project_id.0], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
         for pair in pairs {
-            let (task_id, tag) = pair?;
+            let (task_id, tag) = pair;
             tags.entry(task_id).or_default().push(tag);
         }
         for task in &mut tasks {
@@ -139,17 +140,16 @@ impl TaskRepo {
     }
 
     pub fn delete(conn: &Connection, id: TaskId) -> Result<(), StorageError> {
-        conn.execute("DELETE FROM tasks WHERE id = ?1", params![id.0])?;
-        Ok(())
+        crate::mysql_db::delete_task_tree(conn, id.0)
     }
 
-    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Task> {
+    fn from_row(row: &Row) -> Result<Task, StorageError> {
         let status: String = row.get(4)?;
         let priority: String = row.get(5)?;
         Ok(Task {
             id: TaskId(row.get(0)?),
             project_id: ProjectId(row.get(1)?),
-            parent_id: row.get::<_, Option<i64>>(2)?.map(TaskId),
+            parent_id: row.get::<Option<i64>>(2)?.map(TaskId),
             title: row.get(3)?,
             status: str_to_status(&status),
             priority: str_to_priority(&priority),
@@ -201,12 +201,11 @@ fn str_to_priority(s: &str) -> TaskPriority {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{migrations::run_migrations, open_in_memory, projects::ProjectRepo};
+    use crate::{projects::ProjectRepo, scratch_connection};
     use devspace_core::Project;
 
     fn setup() -> Connection {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         let project = Project::new(ProjectId(1), "P", 0).unwrap();
         ProjectRepo::insert(&conn, &project).unwrap();
         conn

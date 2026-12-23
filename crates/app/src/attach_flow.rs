@@ -1,5 +1,5 @@
 //! The file-attach loop shared by the task page and the project page:
-//! prepare each picked file, copy it off the UI thread, then record it.
+//! prepare each picked file, upload it off the UI thread, then record it.
 
 use std::path::PathBuf;
 
@@ -8,21 +8,20 @@ use gpui::{AsyncApp, Entity};
 
 use crate::state::AppState;
 
-/// Attaches `paths` to `task` (or to the project when `None`). Copies run on
+/// Attaches `paths` to `task` (or to the project when `None`). Uploads run on
 /// the background executor so a large file cannot freeze the UI. Returns how
 /// many files were added and the last failure message, if any.
 pub async fn attach_paths(
     state: &Entity<AppState>,
     task: Option<TaskId>,
     paths: Vec<PathBuf>,
-    copy: bool,
     cx: &mut AsyncApp,
 ) -> (usize, Option<String>) {
     let mut added = 0usize;
     let mut failure: Option<String> = None;
     for path in paths {
-        let prepared = state.update(cx, |state, _| state.prepare_attachment(task, &path, copy));
-        let job = match prepared {
+        let prepared = state.update(cx, |state, _| state.prepare_attachment(task, &path));
+        let mut job = match prepared {
             Ok(job) => job,
             Err(message) => {
                 failure = Some(message);
@@ -37,7 +36,7 @@ pub async fn attach_paths(
             })
             .await;
         if let Err(e) = result {
-            failure = Some(format!("Couldn't copy “{}”: {e}", job.name()));
+            failure = Some(format!("Couldn't upload “{}”: {e}", job.name()));
             continue;
         }
         match state.update(cx, |state, cx| {

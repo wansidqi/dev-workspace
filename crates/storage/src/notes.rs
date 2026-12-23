@@ -1,5 +1,5 @@
+use crate::db::{params, Connection, Row};
 use devspace_core::{Note, NoteId, NoteKind, ProjectId, TaskId};
-use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::StorageError;
 
@@ -8,7 +8,7 @@ pub struct NoteRepo;
 impl NoteRepo {
     pub fn insert(conn: &Connection, note: &Note) -> Result<(), StorageError> {
         conn.execute(
-            "INSERT INTO notes (id, project_id, task_id, kind, title, file_path, updated_at)
+            "INSERT INTO notes (id, project_id, task_id, kind, title, object_key, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 note.id.0,
@@ -25,7 +25,7 @@ impl NoteRepo {
 
     pub fn update(conn: &Connection, note: &Note) -> Result<(), StorageError> {
         conn.execute(
-            "UPDATE notes SET task_id = ?2, kind = ?3, title = ?4, file_path = ?5, updated_at = ?6
+            "UPDATE notes SET task_id = ?2, kind = ?3, title = ?4, object_key = ?5, updated_at = ?6
              WHERE id = ?1",
             params![
                 note.id.0,
@@ -40,37 +40,35 @@ impl NoteRepo {
     }
 
     pub fn get(conn: &Connection, id: NoteId) -> Result<Option<Note>, StorageError> {
-        conn.query_row(
-            "SELECT id, project_id, task_id, kind, title, file_path, updated_at
+        conn.query_opt(
+            "SELECT id, project_id, task_id, kind, title, object_key, updated_at
              FROM notes WHERE id = ?1",
             params![id.0],
             Self::from_row,
         )
-        .optional()
-        .map_err(StorageError::from)
     }
 
     pub fn list_for_project(
         conn: &Connection,
         project_id: ProjectId,
     ) -> Result<Vec<Note>, StorageError> {
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, task_id, kind, title, file_path, updated_at
+        let rows = conn.query(
+            "SELECT id, project_id, task_id, kind, title, object_key, updated_at
              FROM notes WHERE project_id = ?1 ORDER BY updated_at DESC",
+            params![project_id.0],
+            Self::from_row,
         )?;
-        let rows = stmt.query_map(params![project_id.0], Self::from_row)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        Ok(rows)
     }
 
     pub fn list_for_task(conn: &Connection, task_id: TaskId) -> Result<Vec<Note>, StorageError> {
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, task_id, kind, title, file_path, updated_at
+        let rows = conn.query(
+            "SELECT id, project_id, task_id, kind, title, object_key, updated_at
              FROM notes WHERE task_id = ?1 ORDER BY updated_at DESC",
+            params![task_id.0],
+            Self::from_row,
         )?;
-        let rows = stmt.query_map(params![task_id.0], Self::from_row)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        Ok(rows)
     }
 
     pub fn delete(conn: &Connection, id: NoteId) -> Result<(), StorageError> {
@@ -78,12 +76,12 @@ impl NoteRepo {
         Ok(())
     }
 
-    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Note> {
+    fn from_row(row: &Row) -> Result<Note, StorageError> {
         let kind: String = row.get(3)?;
         Ok(Note {
             id: NoteId(row.get(0)?),
             project_id: ProjectId(row.get(1)?),
-            task_id: row.get::<_, Option<i64>>(2)?.map(TaskId),
+            task_id: row.get::<Option<i64>>(2)?.map(TaskId),
             kind: str_to_kind(&kind),
             title: row.get(4)?,
             file_path: row.get(5)?,
@@ -113,12 +111,11 @@ fn str_to_kind(s: &str) -> NoteKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{migrations::run_migrations, open_in_memory, projects::ProjectRepo};
+    use crate::{projects::ProjectRepo, scratch_connection};
     use devspace_core::Project;
 
     fn setup() -> Connection {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         let project = Project::new(ProjectId(1), "P", 0).unwrap();
         ProjectRepo::insert(&conn, &project).unwrap();
         conn

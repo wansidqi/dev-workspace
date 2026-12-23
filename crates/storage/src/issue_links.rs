@@ -1,5 +1,5 @@
+use crate::db::{params, Connection, Row};
 use devspace_core::{IssueLink, ProjectId, RepoId, TaskId};
-use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::StorageError;
 
@@ -12,24 +12,25 @@ impl IssueLinkRepo {
     /// database refuses a repo from another project and a second task for
     /// the same issue.
     pub fn set(conn: &Connection, link: &IssueLink) -> Result<(), StorageError> {
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM task_issue_links WHERE task_id = ?1",
-            params![link.task_id.0],
-        )?;
-        tx.execute(
-            "INSERT INTO task_issue_links (task_id, repo_id, number, issue_id, remote_updated)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                link.task_id.0,
-                link.repo_id.0,
-                link.number as i64,
-                link.issue_id as i64,
-                link.remote_updated
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
+        conn.transaction(|| {
+            conn.execute(
+                "DELETE FROM task_issue_links WHERE task_id = ?1",
+                params![link.task_id.0],
+            )?;
+            conn.execute(
+                "INSERT INTO task_issue_links
+                 (task_id, project_id, repo_id, number, issue_id, remote_updated)
+             VALUES (?1, (SELECT project_id FROM tasks WHERE id = ?1), ?2, ?3, ?4, ?5)",
+                params![
+                    link.task_id.0,
+                    link.repo_id.0,
+                    link.number as i64,
+                    link.issue_id as i64,
+                    link.remote_updated
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// Remembers the issue's `updated_at` after a pull or push.
@@ -54,14 +55,12 @@ impl IssueLinkRepo {
     }
 
     pub fn get(conn: &Connection, task: TaskId) -> Result<Option<IssueLink>, StorageError> {
-        conn.query_row(
+        conn.query_opt(
             "SELECT task_id, repo_id, number, issue_id, remote_updated
              FROM task_issue_links WHERE task_id = ?1",
             params![task.0],
             Self::from_row,
         )
-        .optional()
-        .map_err(StorageError::from)
     }
 
     /// Every link of a project's tasks, in one query.
@@ -69,22 +68,22 @@ impl IssueLinkRepo {
         conn: &Connection,
         project: ProjectId,
     ) -> Result<Vec<IssueLink>, StorageError> {
-        let mut stmt = conn.prepare(
+        let rows = conn.query(
             "SELECT l.task_id, l.repo_id, l.number, l.issue_id, l.remote_updated
              FROM task_issue_links l JOIN tasks t ON t.id = l.task_id
              WHERE t.project_id = ?1 ORDER BY l.repo_id, l.number",
+            params![project.0],
+            Self::from_row,
         )?;
-        let rows = stmt.query_map(params![project.0], Self::from_row)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::from)
+        Ok(rows)
     }
 
-    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<IssueLink> {
+    fn from_row(row: &Row) -> Result<IssueLink, StorageError> {
         Ok(IssueLink {
             task_id: TaskId(row.get(0)?),
             repo_id: RepoId(row.get(1)?),
-            number: row.get::<_, i64>(2)? as u64,
-            issue_id: row.get::<_, i64>(3)? as u64,
+            number: row.get::<i64>(2)? as u64,
+            issue_id: row.get::<i64>(3)? as u64,
             remote_updated: row.get(4)?,
         })
     }
@@ -93,19 +92,17 @@ impl IssueLinkRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        migrations::run_migrations, open_in_memory, projects::ProjectRepo, tasks::TaskRepo,
-    };
+    use crate::{projects::ProjectRepo, scratch_connection, tasks::TaskRepo};
     use devspace_core::{Project, Task};
 
     fn setup() -> Connection {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         for p in [1, 2] {
             ProjectRepo::insert(&conn, &Project::new(ProjectId(p), "P", 0).unwrap()).unwrap();
         }
-        conn.execute_batch(
-            "INSERT INTO repos (id, project_id, path, name) VALUES (1, 1, '/a', 'a'), (2, 2, '/b', 'b');",
+        conn.execute(
+            "INSERT INTO repos (id, project_id, name) VALUES (1, 1, 'a'), (2, 2, 'b')",
+            [],
         )
         .unwrap();
         for (id, project) in [(1, 1), (2, 1), (3, 2)] {

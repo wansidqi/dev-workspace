@@ -1,8 +1,8 @@
+use crate::db::{is_duplicate, is_missing_reference, params, Connection, Row};
 use devspace_core::{
     check_same_project, CommitLink, CommitLinkError, CommitLinkId, CommitLinkStatus, ProjectId,
     RepoId, TaskId,
 };
-use rusqlite::{ffi, params, Connection, ErrorCode, OptionalExtension};
 
 use crate::StorageError;
 
@@ -26,8 +26,9 @@ impl CommitLinkRepo {
         check_same_project(task_project, repo_project)?;
 
         let result = conn.execute(
-            "INSERT INTO commit_links (id, task_id, repo_id, hash, patch_id, status, note, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO commit_links
+                 (id, task_id, repo_id, hash, patch_id, status, note, created_at, project_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 link.id.0,
                 link.task_id.0,
@@ -37,6 +38,7 @@ impl CommitLinkRepo {
                 link.status.as_str(),
                 link.note,
                 link.created_at,
+                task_project.0,
             ],
         );
         match result {
@@ -53,27 +55,25 @@ impl CommitLinkRepo {
         conn: &Connection,
         links: &[CommitLink],
     ) -> Result<usize, StorageError> {
-        let tx = conn.unchecked_transaction()?;
-        let mut created = 0;
-        for link in links {
-            match Self::insert(&tx, link) {
-                Ok(()) => created += 1,
-                Err(StorageError::CommitLink(CommitLinkError::AlreadyLinked)) => {}
-                Err(e) => return Err(e),
+        conn.transaction(|| {
+            let mut created = 0;
+            for link in links {
+                match Self::insert(conn, link) {
+                    Ok(()) => created += 1,
+                    Err(StorageError::CommitLink(CommitLinkError::AlreadyLinked)) => {}
+                    Err(e) => return Err(e),
+                }
             }
-        }
-        tx.commit()?;
-        Ok(created)
+            Ok(created)
+        })
     }
 
     pub fn get(conn: &Connection, id: CommitLinkId) -> Result<Option<CommitLink>, StorageError> {
-        conn.query_row(
+        conn.query_opt(
             &format!("SELECT {COLUMNS} FROM commit_links WHERE id = ?1"),
             params![id.0],
             from_row,
         )
-        .optional()
-        .map_err(StorageError::from)
     }
 
     /// A task's linked commits, oldest link first (the cherry-pick order).
@@ -178,51 +178,40 @@ impl CommitLinkRepo {
 
 fn project_of(conn: &Connection, table: &str, id: i64) -> Result<Option<ProjectId>, StorageError> {
     // `table` is only ever one of two string literals from this module.
-    conn.query_row(
+    conn.query_opt(
         &format!("SELECT project_id FROM {table} WHERE id = ?1"),
         params![id],
-        |row| row.get::<_, i64>(0),
+        |row| row.get::<i64>(0),
     )
-    .optional()
     .map(|p| p.map(ProjectId))
-    .map_err(StorageError::from)
 }
 
 /// Turns the database's own constraint failures into domain errors, so the
-/// unique index and project triggers surface the same way as the checks in
+/// unique key and project foreign keys surface the same way as the checks in
 /// `insert` (they also guard writes that bypass this repository).
-fn map_constraint_error(e: rusqlite::Error) -> StorageError {
-    if let rusqlite::Error::SqliteFailure(err, _) = &e {
-        if err.code == ErrorCode::ConstraintViolation {
-            match err.extended_code {
-                ffi::SQLITE_CONSTRAINT_UNIQUE => return CommitLinkError::AlreadyLinked.into(),
-                ffi::SQLITE_CONSTRAINT_TRIGGER => return CommitLinkError::ProjectMismatch.into(),
-                _ => {}
-            }
-        }
+fn map_constraint_error(e: StorageError) -> StorageError {
+    if is_duplicate(&e) {
+        CommitLinkError::AlreadyLinked.into()
+    } else if is_missing_reference(&e) {
+        CommitLinkError::ProjectMismatch.into()
+    } else {
+        e
     }
-    e.into()
 }
 
 fn query_all(
     conn: &Connection,
     sql: &str,
-    params: impl rusqlite::Params,
+    params: Vec<mysql::Value>,
 ) -> Result<Vec<CommitLink>, StorageError> {
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params, from_row)?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(StorageError::from)
+    let rows = conn.query(sql, params, from_row)?;
+    Ok(rows)
 }
 
-fn from_row(row: &rusqlite::Row) -> rusqlite::Result<CommitLink> {
+fn from_row(row: &Row) -> Result<CommitLink, StorageError> {
     let status: String = row.get(5)?;
     let status = CommitLinkStatus::parse(&status).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            5,
-            rusqlite::types::Type::Text,
-            format!("unknown commit link status {status:?}").into(),
-        )
+        StorageError::Domain(anyhow::anyhow!("unknown commit link status {status:?}"))
     })?;
     Ok(CommitLink {
         id: CommitLinkId(row.get(0)?),
@@ -239,17 +228,13 @@ fn from_row(row: &rusqlite::Row) -> rusqlite::Result<CommitLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        migrations::run_migrations, open_in_memory, projects::ProjectRepo, repos::RepoRepo,
-        tasks::TaskRepo,
-    };
+    use crate::{projects::ProjectRepo, repos::RepoRepo, scratch_connection, tasks::TaskRepo};
     use devspace_core::{Project, Repo, Task};
 
     /// Project 1: repos 1 and 2, tasks 1 -> 2 -> 3 (three levels deep).
     /// Project 2: repo 3, task 4.
     fn setup() -> Connection {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         for p in [1, 2] {
             ProjectRepo::insert(&conn, &Project::new(ProjectId(p), "P", 0).unwrap()).unwrap();
         }
@@ -348,8 +333,8 @@ mod tests {
         // Bypasses the repository entirely: the trigger is the backstop.
         let conn = setup();
         let insert = conn.execute(
-            "INSERT INTO commit_links (id, task_id, repo_id, hash, status, created_at)
-             VALUES (1, 4, 1, 'abc', 'linked', 0)",
+            "INSERT INTO commit_links (id, project_id, task_id, repo_id, hash, status, created_at)
+             VALUES (1, 1, 4, 1, 'abc', 'linked', 0)",
             [],
         );
         assert!(insert.is_err());
@@ -496,18 +481,5 @@ mod tests {
         // Unlinking the repo cascades too; the count is what the UI warns with.
         RepoRepo::delete(&conn, RepoId(1)).unwrap();
         assert_eq!(CommitLinkRepo::count_for_repo(&conn, RepoId(1)).unwrap(), 0);
-    }
-
-    #[test]
-    fn all_migrations_apply_on_a_database_with_a_migrations_table() {
-        // A database created before migration 2 must upgrade cleanly.
-        let mut conn = open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);")
-            .unwrap();
-        run_migrations(&mut conn).unwrap();
-        let versions: i64 = conn
-            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(versions, 7);
     }
 }

@@ -28,4 +28,4 @@ Every edit is saved at once.
 
 Your name, role and title for the sheet, the git author names to match, how many blank rows to pad each table with, and the constants of the hours estimate. Projects can be switched off or reordered.
 
-The timesheet is part of a workspace backup but not of a single project's export.
+The timesheet is stored in the database.

@@ -7,6 +7,7 @@
 
 use super::{now, AppState};
 use devspace_core::{CredentialId, CredentialKind, CredentialMeta};
+use devspace_storage::new_id;
 use devspace_storage::{CredentialRepo, KeyringStore, Secret, Vault};
 
 impl AppState {
@@ -30,9 +31,6 @@ impl AppState {
         };
         self.credentials =
             CredentialRepo::list_for_project(&self.conn, project).unwrap_or_default();
-        if let Some(max) = self.credentials.iter().map(|c| c.id.0).max() {
-            self.next_credential_id = self.next_credential_id.max(max + 1);
-        }
     }
 
     /// Stores a new encrypted credential on the selected project.
@@ -47,10 +45,7 @@ impl AppState {
         let project = self
             .selected_project
             .ok_or_else(|| "Select a project first".to_string())?;
-        let id = CredentialId(Self::next_id(
-            &mut self.next_credential_id,
-            self.credentials.iter().map(|c| c.id.0).max().unwrap_or(0),
-        ));
+        let id = CredentialId(new_id());
         let meta = CredentialMeta::new(id, project, label, kind, now())
             .and_then(|m| m.with_contact(username, host))
             .map_err(|e| e.to_string())?;
@@ -156,14 +151,17 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devspace_storage::{open_in_memory, run_migrations, MemoryKeyStore, WorkspacePaths};
+    use devspace_storage::{scratch_connection, MemoryKeyStore, WorkspacePaths};
 
     /// A state with a throwaway in-memory key, so no test touches the keychain.
     fn state() -> AppState {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         let root = std::env::temp_dir().join("devspace-credentials-test-unused");
-        let mut state = AppState::new(conn, WorkspacePaths::new(root));
+        let mut state = AppState::new(
+            conn,
+            WorkspacePaths::new(root),
+            std::sync::Arc::new(devspace_storage::MemoryObjectStore::default()),
+        );
         state.vault = Some(Vault::open(&MemoryKeyStore::new()).unwrap());
         state.create_project("P");
         state

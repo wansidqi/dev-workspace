@@ -29,7 +29,7 @@ use crate::text_input::TextInput;
 use crate::theme::GlassTheme;
 use crate::ui::{
     back_button, button, chip, empty_state, icon, icon_button, icon_chip, notice, section_label,
-    segment, segmented, status_style, tab, tab_bar, ButtonKind, Icon,
+    status_style, tab, tab_bar, ButtonKind, Icon,
 };
 
 pub type CloseHandler = Box<dyn Fn(&mut Window, &mut App)>;
@@ -128,7 +128,6 @@ pub struct TaskDetail {
     /// "Add tag…" input on the task page; Enter adds the tag.
     tag_input: Entity<TextInput>,
     /// Copy picked files into the workspace (default) vs link by path.
-    copy_files: bool,
     /// Result of the last action: (message, is_error).
     notice: Option<(String, bool)>,
     /// Git details for this task's mapped commits, read in the background.
@@ -287,7 +286,6 @@ impl TaskDetail {
             comments_error: None,
             comment_input,
             tag_input,
-            copy_files: true,
             notice: None,
             commit_info: HashMap::new(),
             commit_keys_requested: Vec::new(),
@@ -1025,12 +1023,11 @@ impl TaskDetail {
         });
         let state = self.state.clone();
         let task = self.task_id;
-        let copy = self.copy_files;
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
-            let (added, failure) = attach_paths(&state, Some(task), paths, copy, cx).await;
+            let (added, failure) = attach_paths(&state, Some(task), paths, cx).await;
             let _ = this.update(cx, |this, cx| {
                 this.notice = Some(attach_notice(added, failure));
                 cx.notify();
@@ -1682,42 +1679,7 @@ impl TaskDetail {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.add_files(cx))),
             )
-            .child(
-                segmented(&theme)
-                    .child(
-                        segment(
-                            &theme,
-                            "attach-copy",
-                            "Copy into workspace",
-                            self.copy_files,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.copy_files = true;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        segment(&theme, "attach-link", "Link by path", !self.copy_files).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.copy_files = false;
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            )
             .into_any_element()];
-        out.push(
-            div()
-                .px(theme.space_1)
-                .t_small()
-                .text_color(theme.text_muted)
-                .child(if self.copy_files {
-                    "Files are copied into this project's folder and stay available even if the original moves."
-                } else {
-                    "Files stay where they are; Devspace only remembers the path."
-                })
-                .into_any_element(),
-        );
         if attachments.is_empty() {
             out.push(self.empty(
                 Icon::Paperclip,
@@ -1734,15 +1696,7 @@ impl TaskDetail {
                 .cursor_pointer()
                 .hover(move |s| s.bg(theme.surface_hover))
                 .on_click(cx.listener(move |this, _, _, cx| this.open_file(&for_open, cx)))
-                .child(icon(
-                    if attachment.is_linked {
-                        Icon::Link
-                    } else {
-                        Icon::Paperclip
-                    },
-                    16.0,
-                    theme.text_muted,
-                ))
+                .child(icon(Icon::Paperclip, 16.0, theme.text_muted))
                 .child(
                     div()
                         .flex()
@@ -1756,17 +1710,13 @@ impl TaskDetail {
                                 .truncate()
                                 .child(attachment.name.clone()),
                         )
-                        .child(div().t_small().t_code().text_color(theme.text_muted).child(
-                            format!(
-                                "{} · {}",
-                                if attachment.is_linked {
-                                    "linked"
-                                } else {
-                                    "copied"
-                                },
-                                format_date(attachment.created_at)
-                            ),
-                        )),
+                        .child(
+                            div()
+                                .t_small()
+                                .t_code()
+                                .text_color(theme.text_muted)
+                                .child(format_date(attachment.created_at)),
+                        ),
                 )
                 .child(
                     row_actions()

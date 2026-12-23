@@ -20,17 +20,27 @@ Open **Settings** from the sidebar, with `Ctrl+,`, or from the palette. Changes 
 
 ## Data
 
-Your data lives in one folder. Settings → Data shows where, with a **Show in folder** button that selects the database in your file manager. Inside it:
+Your data is kept on servers you run:
 
-- `app.db`: the database (projects, tasks, links, settings of the timesheet).
-- `projects/<id>/notes` and `projects/<id>/attachments`: your notes as `.md` files and the files you copied in.
-- `backups/`: workspace backups.
-- `settings.txt`: these settings, as plain `key=value` lines.
+- **MySQL 8** holds projects, tasks, links, credentials (encrypted) and the timesheet.
+- **Object storage** (S3-compatible) holds note bodies and attached files.
+
+Both must be running when you start the app, or it will not open.
+
+Settings → Data shows the local data folder, with a **Show in folder** button. Inside it:
+
+- `storage.txt`: the server addresses and user names, as `key=value` lines. Edit it and restart the app to use other servers. A server that is not on this computer must use TLS for MySQL. Passwords are not in this file: they are read from your system keychain (service `devspace`, accounts `mysql` and `s3`). There is no screen for these settings yet.
+- `machine-id`: identifies this computer.
+- `settings.txt`: the settings on this page.
+- `cache/`: copies of attachments you opened.
+
+## Several computers
+
+Computers that use the same database share projects, tasks and notes. A change made elsewhere shows when you next select the project. If two computers edit the same note, the last save wins.
+
+- Repository paths and project folders belong to each computer. A repository linked elsewhere shows as unreadable; there is no way yet to set its path without linking it again, which removes its commit mappings.
+- Saved credentials can only be read on a computer whose keychain has the same vault key. Copying the key is not built into the app yet. See [Credentials vault](topic:credentials).
 
 ## Backup, export and import
 
-- **Backup** copies the whole workspace (database and project files) into a new dated folder under `backups/`. It includes credentials, which are encrypted and unreadable without the keychain key of this computer.
-- **Export** writes one project to a folder named `<project>.devspace-export`. It never includes credentials.
-- **Import** reads such a folder as a **new** project. Every id is renumbered, so it never overwrites an existing project.
-
-Results of these actions appear as a short message at the bottom right of the window.
+The app has no backup, export or import for now. Back up the MySQL database and the storage bucket with your server's own tools.

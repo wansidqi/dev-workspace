@@ -36,8 +36,4 @@ Every git view covers all the repositories of the project at once. See [Git](top
 
 ## Open in IDE
 
-**Open in IDE** runs the IDE command from [Settings](topic:settings) (`code` by default) on the project's first linked repository, or on its data folder when it has none. It starts your IDE directly, without a shell.
-
-## Backup, export and import
-
-A whole project can be exported to a folder and imported again as a new project. See [Settings and data](topic:settings). Credentials are never part of an export.
+**Open in IDE** runs the IDE command from [Settings](topic:settings) (`code` by default) on the project's first linked repository, or on its local data folder when it has none. It starts your IDE directly, without a shell.

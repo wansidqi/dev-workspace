@@ -1,5 +1,5 @@
 //! The "Files" section of the project page: attachments that belong to the
-//! project itself rather than to a task. Same copy-or-link choice, open and
+//! project itself rather than to a task. Same open and
 //! remove rules as the task page's Attachments tab.
 
 use crate::theme::TypeScale;
@@ -11,13 +11,12 @@ use crate::date::format_date;
 use crate::external::{open_attachment, reveal, OpenOutcome};
 use crate::state::AppState;
 use crate::theme::GlassTheme;
-use crate::ui::{button, icon, icon_button, notice, segment, segmented, ButtonKind, Icon};
+use crate::ui::{button, icon, icon_button, notice, ButtonKind, Icon};
 
 pub struct ProjectFiles {
     state: Entity<AppState>,
     theme: GlassTheme,
     /// Copy picked files into the workspace (true) or only link their path.
-    copy_files: bool,
     /// Result of the last action: (message, is_error).
     notice: Option<(String, bool)>,
     /// Row under the pointer, to show its actions.
@@ -29,7 +28,6 @@ impl ProjectFiles {
         Self {
             state,
             theme,
-            copy_files: true,
             notice: None,
             hovered: None,
         }
@@ -43,12 +41,11 @@ impl ProjectFiles {
             prompt: Some("Attach files".into()),
         });
         let state = self.state.clone();
-        let copy = self.copy_files;
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
-            let (added, failure) = attach_paths(&state, None, paths, copy, cx).await;
+            let (added, failure) = attach_paths(&state, None, paths, cx).await;
             let _ = this.update(cx, |this, cx| {
                 this.notice = Some(attach_notice(added, failure));
                 cx.notify();
@@ -124,23 +121,6 @@ impl Render for ProjectFiles {
                             "Add files",
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.add_files(cx))),
-                    )
-                    .child(
-                        segmented(&theme)
-                            .child(
-                                segment(&theme, "project-attach-copy", "Copy", self.copy_files)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_files = true;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                segment(&theme, "project-attach-link", "Link", !self.copy_files)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_files = false;
-                                        cx.notify();
-                                    })),
-                            ),
                     ),
             )
             .when_some(self.notice.clone(), |el, (message, is_error)| {
@@ -156,10 +136,7 @@ impl Render for ProjectFiles {
                         .px(theme.space_2)
                         .t_small()
                         .text_color(theme.text_secondary)
-                        .child(
-                            "No files yet. Copy keeps a copy in the workspace; \
-                             Link only remembers the path.",
-                        ),
+                        .child("No files yet. Added files are uploaded to your storage."),
                 )
             })
             .children(files.into_iter().map(|file| {
@@ -190,15 +167,7 @@ impl Render for ProjectFiles {
                         }
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| this.open_file(id, cx)))
-                    .child(icon(
-                        if file.is_linked {
-                            Icon::Link
-                        } else {
-                            Icon::Paperclip
-                        },
-                        15.0,
-                        theme.text_muted,
-                    ))
+                    .child(icon(Icon::Paperclip, 15.0, theme.text_muted))
                     .child(
                         div()
                             .flex()
@@ -212,13 +181,13 @@ impl Render for ProjectFiles {
                                     .truncate()
                                     .child(SharedString::from(file.name.clone())),
                             )
-                            .child(div().t_small().t_code().text_color(theme.text_muted).child(
-                                format!(
-                                    "{} · {}",
-                                    if file.is_linked { "linked" } else { "copied" },
-                                    format_date(file.created_at)
-                                ),
-                            )),
+                            .child(
+                                div()
+                                    .t_small()
+                                    .t_code()
+                                    .text_color(theme.text_muted)
+                                    .child(format_date(file.created_at)),
+                            ),
                     )
                     .when(hovered, |d| {
                         d.child(

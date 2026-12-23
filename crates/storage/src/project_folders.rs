@@ -1,5 +1,5 @@
+use crate::db::{params, Connection};
 use devspace_core::ProjectId;
-use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::StorageError;
 
@@ -9,28 +9,26 @@ pub struct ProjectFolderRepo;
 
 impl ProjectFolderRepo {
     pub fn get(conn: &Connection, project: ProjectId) -> Result<Option<String>, StorageError> {
-        conn.query_row(
-            "SELECT path FROM project_folders WHERE project_id = ?1",
-            params![project.0],
+        conn.query_opt(
+            "SELECT path FROM project_folders WHERE project_id = ?1 AND machine_id = ?2",
+            params![project.0, conn.machine_id()],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(StorageError::from)
     }
 
     pub fn set(conn: &Connection, project: ProjectId, path: &str) -> Result<(), StorageError> {
         conn.execute(
-            "INSERT INTO project_folders (project_id, path) VALUES (?1, ?2)
-             ON CONFLICT(project_id) DO UPDATE SET path = excluded.path",
-            params![project.0, path],
+            "INSERT INTO project_folders (project_id, machine_id, path) VALUES (?1, ?2, ?3)
+             ON DUPLICATE KEY UPDATE path = ?3",
+            params![project.0, conn.machine_id(), path],
         )?;
         Ok(())
     }
 
     pub fn clear(conn: &Connection, project: ProjectId) -> Result<(), StorageError> {
         conn.execute(
-            "DELETE FROM project_folders WHERE project_id = ?1",
-            params![project.0],
+            "DELETE FROM project_folders WHERE project_id = ?1 AND machine_id = ?2",
+            params![project.0, conn.machine_id()],
         )?;
         Ok(())
     }
@@ -39,12 +37,11 @@ impl ProjectFolderRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{migrations::run_migrations, open_in_memory, projects::ProjectRepo};
+    use crate::{projects::ProjectRepo, scratch_connection};
     use devspace_core::Project;
 
     fn setup() -> Connection {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+        let conn = scratch_connection();
         let project = Project::new(ProjectId(1), "P", 0).unwrap();
         ProjectRepo::insert(&conn, &project).unwrap();
         conn

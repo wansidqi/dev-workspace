@@ -2,7 +2,7 @@
 
 Devspace is a workspace for developers. It keeps your projects, tasks, notes, files, credentials and git history in one place, and starts your own IDE and terminal. It does not replace your IDE: it is the layer around it.
 
-Everything is local. There is no account and nothing needs the network. Remote git actions and the optional GitHub integration are the only parts that use it, and the app works fully without them. Your notes and attachments are plain files, so the data stays portable.
+Your data is kept on servers you run: a MySQL database and S3-compatible object storage, which can both be on this computer. There is no Devspace account. The app needs those two servers to start. See [Settings and data](topic:settings).
 
 ## The window
 
@@ -32,7 +32,7 @@ Pick a topic on the left, or start here:
 - [Terminal and run commands](topic:terminal): the terminal panel and saved commands with a live log.
 - [Timesheet](topic:timesheet): a monthly table of work built from your commits.
 - [Search, palette and shortcuts](topic:search): the command palette and every shortcut.
-- [Settings and data](topic:settings): appearance, IDE, GitHub, data folder, backup, export and import.
+- [Settings and data](topic:settings): appearance, IDE, GitHub, and where your data is kept.
 
 ## Finding your way
 

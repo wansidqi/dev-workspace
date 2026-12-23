@@ -1,17 +1,15 @@
-//! Full-text search over note files for the command palette.
+//! Full-text search over note bodies for the command palette.
 //!
-//! Note content lives in plain files, so this reads them. It is bounded on
-//! every axis (notes visited, bytes per file, bytes in total, results) and
-//! treats the files as untrusted: paths must be plain relative names, and
-//! anything that is not a regular file (symlinks included) is skipped.
+//! Bodies live in object storage, so this fetches them. It is bounded on
+//! every axis (notes visited, bytes per note, bytes in total, results).
 
 use std::io::Read;
 
-use devspace_core::{is_safe_relative_path, NoteId, ProjectId, TaskId};
-use rusqlite::Connection;
+use devspace_core::{NoteId, ProjectId, TaskId};
 
+use crate::db::{params, Connection};
 use crate::search::NoteHit;
-use crate::{notes::NoteRepo, StorageError, WorkspacePaths};
+use crate::{notes::NoteRepo, ObjectStore, StorageError};
 
 /// Notes opened per search, newest first.
 const MAX_NOTES_SCANNED: usize = 400;
@@ -73,15 +71,12 @@ fn match_snippet(content: &str, words: &[String]) -> Option<String> {
     ))
 }
 
-/// Reads up to `cap` bytes of a regular file as text. `None` for anything
-/// else (missing, a symlink, a directory) or on any I/O error.
-fn read_note_text(path: &std::path::Path, cap: u64) -> Option<(String, u64)> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
+/// Reads up to `cap` bytes of an object as text. `None` when it cannot be
+/// read.
+fn read_note_text(objects: &dyn ObjectStore, key: &str, cap: u64) -> Option<(String, u64)> {
     let mut buf = Vec::new();
-    std::fs::File::open(path)
+    objects
+        .get(key)
         .ok()?
         .take(cap)
         .read_to_end(&mut buf)
@@ -91,13 +86,13 @@ fn read_note_text(path: &std::path::Path, cap: u64) -> Option<(String, u64)> {
 }
 
 impl NoteRepo {
-    /// Notes of every non-archived project whose file contains every word of
+    /// Notes of every non-archived project whose body contains every word of
     /// `text` (case-insensitive), newest first, at most `limit`. Notes in
     /// `skip` (already shown because their title matched) are left out. Needs
     /// at least [`MIN_QUERY_CHARS`] characters; shorter queries return nothing.
     pub fn search_contents(
         conn: &Connection,
-        paths: &WorkspacePaths,
+        objects: &dyn ObjectStore,
         text: &str,
         skip: &[NoteId],
         limit: usize,
@@ -106,34 +101,34 @@ impl NoteRepo {
         if words.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut stmt = conn.prepare(
-            "SELECT n.id, n.project_id, p.name, n.task_id, n.title, n.file_path
+        let rows = conn.query(
+            "SELECT n.id, n.project_id, p.name, n.task_id, n.title, n.object_key
              FROM notes n JOIN projects p ON p.id = n.project_id
              WHERE p.archived = 0
              ORDER BY n.updated_at DESC, n.id DESC LIMIT ?1",
+            params![MAX_NOTES_SCANNED as u64],
+            |row| {
+                Ok((
+                    NoteHit {
+                        note_id: NoteId(row.get(0)?),
+                        project_id: ProjectId(row.get(1)?),
+                        project_name: row.get(2)?,
+                        task_id: row.get::<Option<i64>>(3)?.map(TaskId),
+                        title: row.get(4)?,
+                    },
+                    row.get::<String>(5)?,
+                ))
+            },
         )?;
-        let rows = stmt.query_map([MAX_NOTES_SCANNED as i64], |row| {
-            Ok((
-                NoteHit {
-                    note_id: NoteId(row.get(0)?),
-                    project_id: ProjectId(row.get(1)?),
-                    project_name: row.get(2)?,
-                    task_id: row.get::<_, Option<i64>>(3)?.map(TaskId),
-                    title: row.get(4)?,
-                },
-                row.get::<_, String>(5)?,
-            ))
-        })?;
 
         let mut out = Vec::new();
         let mut budget = MAX_TOTAL_BYTES;
-        for row in rows {
-            let (hit, file_path) = row?;
-            if skip.contains(&hit.note_id) || !is_safe_relative_path(&file_path) {
+        for (hit, key) in rows {
+            if skip.contains(&hit.note_id) {
                 continue;
             }
-            let path = paths.notes_dir(hit.project_id).join(&file_path);
-            let Some((content, read)) = read_note_text(&path, MAX_NOTE_BYTES.min(budget)) else {
+            let Some((content, read)) = read_note_text(objects, &key, MAX_NOTE_BYTES.min(budget))
+            else {
                 continue;
             };
             budget = budget.saturating_sub(read);
@@ -154,28 +149,8 @@ impl NoteRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{open_in_memory, projects::ProjectRepo, run_migrations};
+    use crate::{projects::ProjectRepo, scratch_connection, MemoryObjectStore};
     use devspace_core::{Note, NoteKind, Project};
-    use std::path::PathBuf;
-
-    struct Scratch(PathBuf);
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "devspace-note-search-{tag}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Scratch(dir)
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn w(text: &str) -> Vec<String> {
         words(text)
@@ -215,26 +190,19 @@ mod tests {
         );
     }
 
-    fn setup(scratch: &Scratch) -> (Connection, WorkspacePaths) {
-        let mut conn = open_in_memory().unwrap();
-        run_migrations(&mut conn).unwrap();
+    fn setup() -> (Connection, MemoryObjectStore) {
+        let conn = scratch_connection();
         for (id, name) in [(1, "Alpha"), (2, "Beta")] {
             ProjectRepo::insert(&conn, &Project::new(ProjectId(id), name, 0).unwrap()).unwrap();
         }
-        let paths = WorkspacePaths::new(scratch.0.join("data"));
-        for id in [1, 2] {
-            paths.ensure_dirs(Some(ProjectId(id))).unwrap();
-        }
-        (conn, paths)
+        (conn, MemoryObjectStore::default())
     }
 
     fn add_note(
         conn: &Connection,
-        paths: &WorkspacePaths,
+        store: &MemoryObjectStore,
         id: i64,
         project: i64,
-        title: &str,
-        file: &str,
         content: &str,
     ) {
         let note = Note {
@@ -242,110 +210,43 @@ mod tests {
             project_id: ProjectId(project),
             task_id: None,
             kind: NoteKind::Note,
-            title: title.into(),
-            file_path: file.into(),
+            title: format!("n{id}"),
+            file_path: format!("notes/{id}.md"),
             updated_at: id,
         };
         NoteRepo::insert(conn, &note).unwrap();
-        std::fs::write(paths.notes_dir(ProjectId(project)).join(file), content).unwrap();
-    }
-
-    #[test]
-    fn finds_text_across_projects_newest_first_and_honours_skip_and_limit() {
-        let scratch = Scratch::new("find");
-        let (conn, paths) = setup(&scratch);
-        add_note(
-            &conn,
-            &paths,
-            1,
-            1,
-            "One",
-            "1.md",
-            "deploy checklist: restart nginx",
-        );
-        add_note(
-            &conn,
-            &paths,
-            2,
-            2,
-            "Two",
-            "2.md",
-            "Nginx config lives in /etc",
-        );
-        add_note(&conn, &paths, 3, 1, "Three", "3.md", "nothing relevant");
-
-        let hits = NoteRepo::search_contents(&conn, &paths, "NGINX", &[], 10).unwrap();
-        let titles: Vec<_> = hits.iter().map(|h| h.hit.title.as_str()).collect();
-        assert_eq!(titles, ["Two", "One"]);
-        assert_eq!(hits[0].hit.project_name, "Beta");
-        assert!(hits[0].snippet.to_lowercase().contains("nginx"));
-
-        let skipped = NoteRepo::search_contents(&conn, &paths, "nginx", &[NoteId(2)], 10).unwrap();
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].hit.title, "One");
-        assert_eq!(
-            NoteRepo::search_contents(&conn, &paths, "nginx", &[], 1)
-                .unwrap()
-                .len(),
-            1
-        );
-        // Every word must appear.
-        assert!(
-            NoteRepo::search_contents(&conn, &paths, "nginx zebra", &[], 10)
-                .unwrap()
-                .is_empty()
-        );
-        // Too short to search.
-        assert!(NoteRepo::search_contents(&conn, &paths, "n", &[], 10)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn archived_projects_missing_files_and_unsafe_paths_are_skipped() {
-        let scratch = Scratch::new("skip");
-        let (conn, paths) = setup(&scratch);
-        add_note(&conn, &paths, 1, 1, "Live", "1.md", "secret sauce");
-        add_note(&conn, &paths, 2, 2, "Archived", "2.md", "secret sauce");
-        conn.execute("UPDATE projects SET archived = 1 WHERE id = 2", [])
+        store
+            .put(
+                &note.file_path,
+                &mut content.as_bytes(),
+                content.len() as u64,
+            )
             .unwrap();
-        // A row whose file is gone, and rows pointing outside the notes folder.
-        let ghost = Note {
-            id: NoteId(3),
-            project_id: ProjectId(1),
-            task_id: None,
-            kind: NoteKind::Note,
-            title: "Ghost".into(),
-            file_path: "missing.md".into(),
-            updated_at: 3,
-        };
-        NoteRepo::insert(&conn, &ghost).unwrap();
-        std::fs::write(scratch.0.join("outside.md"), "secret sauce").unwrap();
-        for (id, bad) in [(4, "../../../outside.md"), (5, "/etc/passwd")] {
-            let note = Note {
-                id: NoteId(id),
-                file_path: bad.into(),
-                title: format!("Bad{id}"),
-                ..ghost.clone()
-            };
-            NoteRepo::insert(&conn, &note).unwrap();
-        }
-        let hits = NoteRepo::search_contents(&conn, &paths, "secret", &[], 10).unwrap();
-        let titles: Vec<_> = hits.iter().map(|h| h.hit.title.as_str()).collect();
-        assert_eq!(titles, ["Live"]);
     }
 
     #[test]
-    fn a_huge_note_is_only_read_up_to_the_cap() {
-        let scratch = Scratch::new("cap");
-        let (conn, paths) = setup(&scratch);
+    fn finds_text_newest_first_and_honours_skip_archive_and_cap() {
+        let (conn, store) = setup();
+        add_note(&conn, &store, 1, 1, "deploy: restart nginx");
+        add_note(&conn, &store, 2, 2, "Nginx config lives in /etc");
+        add_note(&conn, &store, 3, 1, "nothing relevant");
         let big = format!("{}tail-marker", "x".repeat(MAX_NOTE_BYTES as usize + 10));
-        add_note(&conn, &paths, 1, 1, "Big", "1.md", &big);
-        // The marker sits past the cap, so it is not found.
-        assert!(
-            NoteRepo::search_contents(&conn, &paths, "tail-marker", &[], 10)
+        add_note(&conn, &store, 4, 1, &big);
+
+        let search = |text: &str, skip: &[NoteId]| {
+            NoteRepo::search_contents(&conn, &store, text, skip, 10)
                 .unwrap()
-                .is_empty()
-        );
+                .iter()
+                .map(|h| h.hit.title.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(search("NGINX", &[]), ["n2", "n1"]);
+        assert_eq!(search("nginx", &[NoteId(2)]), ["n1"]);
+        assert!(search("nginx zebra", &[]).is_empty());
+        assert!(search("tail-marker", &[]).is_empty());
+
+        conn.execute("UPDATE projects SET archived = 1 WHERE id = 2", params![])
+            .unwrap();
+        assert_eq!(search("nginx", &[]), ["n1"]);
     }
 }

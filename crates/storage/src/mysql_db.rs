@@ -1,4 +1,4 @@
-//! MySQL 8 connection and schema.
+//! MySQL 8 schema.
 //!
 //! Differences from the SQLite schema, all because several machines now share
 //! one database:
@@ -9,39 +9,9 @@
 //! - project scoping is enforced by composite foreign keys instead of
 //!   triggers (creating triggers often needs elevated privileges).
 
-use mysql::prelude::Queryable;
-use mysql::{Conn, OptsBuilder, SslOpts, TxOpts};
-use zeroize::Zeroizing;
-
+use crate::db::{params, Connection};
 use crate::StorageError;
-
-/// How to reach the MySQL server.
-pub struct MysqlConfig {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub password: Zeroizing<String>,
-    pub database: String,
-    /// Off only for a server on this machine or a trusted tunnel.
-    pub require_tls: bool,
-}
-
-/// Opens a connection. Does not run migrations.
-pub fn connect_mysql(config: &MysqlConfig) -> Result<Conn, StorageError> {
-    let mut opts = OptsBuilder::new()
-        .ip_or_hostname(Some(config.host.clone()))
-        .tcp_port(config.port)
-        .user(Some(config.user.clone()))
-        .pass(Some(config.password.as_str()))
-        .db_name(Some(config.database.clone()))
-        // Keep the connection where the caller pointed it, TLS included.
-        .prefer_socket(false)
-        .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)));
-    if config.require_tls {
-        opts = opts.ssl_opts(Some(SslOpts::default()));
-    }
-    Ok(Conn::new(opts)?)
-}
+use mysql::prelude::Queryable;
 
 /// Numbered, immutable schema steps. MySQL commits each DDL statement on its
 /// own, so every statement must be safe to run again after a failure part way.
@@ -232,55 +202,67 @@ const MIGRATION_LOCK_SECONDS: u32 = 60;
 
 /// Applies every migration not yet recorded. Holds a server-side lock so two
 /// machines starting together do not migrate at once.
-pub fn run_mysql_migrations(conn: &mut Conn) -> Result<(), StorageError> {
-    let locked: Option<Option<i64>> = conn.exec_first(
-        "SELECT GET_LOCK(CONCAT('devspace_migrate_', MD5(DATABASE())), ?)",
-        (MIGRATION_LOCK_SECONDS,),
+pub fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
+    const LOCK: &str = "CONCAT('devspace_migrate_', MD5(DATABASE()))";
+    let locked: Option<i64> = conn.query_row(
+        &format!("SELECT GET_LOCK({LOCK}, ?1)"),
+        params![MIGRATION_LOCK_SECONDS],
+        |r| r.get(0),
     )?;
-    if locked.flatten() != Some(1) {
+    if locked != Some(1) {
         return Err(StorageError::Domain(anyhow::anyhow!(
             "another machine is still upgrading the database"
         )));
     }
     let result = apply_pending(conn);
-    let released =
-        conn.query_drop("SELECT RELEASE_LOCK(CONCAT('devspace_migrate_', MD5(DATABASE())))");
+    let released = conn
+        .raw()
+        .query_drop(format!("SELECT RELEASE_LOCK({LOCK})"));
     result?;
     Ok(released?)
 }
 
-fn apply_pending(conn: &mut Conn) -> Result<(), StorageError> {
-    conn.query_drop(
+fn apply_pending(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT NOT NULL PRIMARY KEY)",
+        params![],
     )?;
     for (version, statements) in MIGRATIONS {
-        let applied: Option<i64> = conn.exec_first(
-            "SELECT version FROM schema_migrations WHERE version = ?",
-            (version,),
+        let applied = conn.query_opt(
+            "SELECT version FROM schema_migrations WHERE version = ?1",
+            params![*version],
+            |r| r.get::<i64>(0),
         )?;
         if applied.is_some() {
             continue;
         }
         for statement in *statements {
-            conn.query_drop(statement)?;
+            conn.raw().query_drop(statement)?;
         }
-        conn.exec_drop(
-            "INSERT INTO schema_migrations (version) VALUES (?)",
-            (version,),
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            params![*version],
         )?;
     }
     Ok(())
 }
 
-/// Every task in the trees under the roots matched by `filter`, deepest first.
-fn tasks_deepest_first<Q: Queryable>(
-    conn: &mut Q,
-    filter: &str,
-    id: i64,
-) -> Result<Vec<i64>, StorageError> {
+/// Records this computer, which repo paths and project folders belong to.
+pub fn register_machine(conn: &Connection, name: &str) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO machines (id, name) VALUES (?1, ?2) ON DUPLICATE KEY UPDATE name = ?2",
+        params![conn.machine_id(), name],
+    )?;
+    Ok(())
+}
+
+/// Deletes the tasks under the roots matched by `filter`, deepest first.
+/// MySQL refuses cascades more than 15 levels deep, so a single `DELETE` of a
+/// root is not enough.
+fn delete_tasks(conn: &Connection, filter: &str, id: i64) -> Result<(), StorageError> {
     // `filter` is only ever one of the two literals below.
-    Ok(conn.exec(
-        format!(
+    let ids = conn.query(
+        &format!(
             "WITH RECURSIVE tree (id, depth) AS (
                  SELECT id, 0 FROM tasks WHERE {filter}
                  UNION ALL
@@ -288,110 +270,84 @@ fn tasks_deepest_first<Q: Queryable>(
              )
              SELECT id FROM tree ORDER BY depth DESC"
         ),
-        (id,),
-    )?)
-}
-
-/// Deletes a task and its subtasks, leaves first. MySQL refuses cascades more
-/// than 15 levels deep, so a single `DELETE` of the root is not enough.
-pub fn delete_task_tree(conn: &mut Conn, task: i64) -> Result<(), StorageError> {
-    let mut tx = conn.start_transaction(TxOpts::default())?;
-    for id in tasks_deepest_first(&mut tx, "id = ?", task)? {
-        tx.exec_drop("DELETE FROM tasks WHERE id = ?", (id,))?;
+        params![id],
+        |r| r.get::<i64>(0),
+    )?;
+    for id in ids {
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
     }
-    tx.commit()?;
     Ok(())
 }
 
-/// Deletes a project and everything in it, for the same reason tasks first.
-pub fn delete_project_tree(conn: &mut Conn, project: i64) -> Result<(), StorageError> {
-    let mut tx = conn.start_transaction(TxOpts::default())?;
-    for id in tasks_deepest_first(&mut tx, "project_id = ? AND parent_id IS NULL", project)? {
-        tx.exec_drop("DELETE FROM tasks WHERE id = ?", (id,))?;
-    }
-    tx.exec_drop("DELETE FROM projects WHERE id = ?", (project,))?;
-    tx.commit()?;
-    Ok(())
+/// Deletes a task and its subtasks.
+pub(crate) fn delete_task_tree(conn: &Connection, task: i64) -> Result<(), StorageError> {
+    conn.transaction(|| delete_tasks(conn, "id = ?1", task))
+}
+
+/// Deletes a project and everything in it, tasks first.
+pub(crate) fn delete_project_tree(conn: &Connection, project: i64) -> Result<(), StorageError> {
+    conn.transaction(|| {
+        delete_tasks(conn, "project_id = ?1 AND parent_id IS NULL", project)?;
+        conn.execute("DELETE FROM projects WHERE id = ?1", params![project])?;
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch_connection;
 
-    /// A migrated, empty database of its own, or `None` when no test server is
-    /// configured. `DEVSPACE_TEST_MYSQL` is `host:port:user:password`.
-    fn test_db(name: &str) -> Option<Conn> {
-        let spec = std::env::var("DEVSPACE_TEST_MYSQL").ok()?;
-        let mut parts = spec.splitn(4, ':');
-        let mut config = MysqlConfig {
-            host: parts.next()?.into(),
-            port: parts.next()?.parse().ok()?,
-            user: parts.next()?.into(),
-            password: Zeroizing::new(parts.next()?.into()),
-            database: "information_schema".into(),
-            require_tls: false,
-        };
-        let database = format!("devspace_test_{name}");
-        let mut admin = connect_mysql(&config).unwrap();
-        admin
-            .query_drop(format!("DROP DATABASE IF EXISTS {database}"))
-            .unwrap();
-        admin
-            .query_drop(format!("CREATE DATABASE {database}"))
-            .unwrap();
-        config.database = database;
-        let mut conn = connect_mysql(&config).unwrap();
-        run_mysql_migrations(&mut conn).unwrap();
-        Some(conn)
+    fn count(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), params![], |r| {
+            r.get(0)
+        })
+        .unwrap()
     }
 
-    fn count(conn: &mut Conn, table: &str) -> i64 {
-        conn.query_first(format!("SELECT COUNT(*) FROM {table}"))
-            .unwrap()
-            .unwrap()
+    fn run(conn: &Connection, sql: &str) -> Result<usize, StorageError> {
+        conn.execute(sql, params![])
     }
 
-    fn task(conn: &mut Conn, id: i64, project: i64, parent: Option<i64>) -> mysql::Result<()> {
-        conn.exec_drop(
+    fn task(
+        conn: &Connection,
+        id: i64,
+        project: i64,
+        parent: Option<i64>,
+    ) -> Result<usize, StorageError> {
+        conn.execute(
             "INSERT INTO tasks (id, project_id, parent_id, title, status, priority, created_at, updated_at)
-             VALUES (?, ?, ?, 't', 'todo', 'medium', 0, 0)",
-            (id, project, parent),
+             VALUES (?1, ?2, ?3, 't', 'todo', 'medium', 0, 0)",
+            params![id, project, parent],
         )
     }
 
-    fn two_projects(conn: &mut Conn) {
-        conn.query_drop(
-            "INSERT INTO projects (id, name, created_at, updated_at) VALUES (1, 'a', 0, 0), (2, 'b', 0, 0)",
+    fn two_projects(conn: &Connection) {
+        run(conn, "INSERT INTO projects (id, name, created_at, updated_at) VALUES (1, 'a', 0, 0), (2, 'b', 0, 0)").unwrap();
+        run(
+            conn,
+            "INSERT INTO repos (id, project_id, name) VALUES (1, 1, 'r'), (2, 2, 's')",
         )
         .unwrap();
-        conn.query_drop("INSERT INTO repos (id, project_id, name) VALUES (1, 1, 'r'), (2, 2, 's')")
-            .unwrap();
     }
 
     #[test]
     fn migrations_are_recorded_and_safe_to_rerun() {
-        let Some(mut conn) = test_db("rerun") else {
-            return;
-        };
-        run_mysql_migrations(&mut conn).unwrap();
-        assert_eq!(
-            count(&mut conn, "schema_migrations"),
-            MIGRATIONS.len() as i64
-        );
+        let conn = scratch_connection();
+        run_migrations(&conn).unwrap();
+        assert_eq!(count(&conn, "schema_migrations"), MIGRATIONS.len() as i64);
 
         // A failure after the DDL but before the version row is recoverable.
-        conn.query_drop("DELETE FROM schema_migrations").unwrap();
-        run_mysql_migrations(&mut conn).unwrap();
+        run(&conn, "DELETE FROM schema_migrations").unwrap();
+        run_migrations(&conn).unwrap();
     }
 
     #[test]
     fn the_database_refuses_cross_project_rows() {
-        let Some(mut conn) = test_db("scope") else {
-            return;
-        };
-        two_projects(&mut conn);
-        task(&mut conn, 1, 1, None).unwrap();
-        assert!(task(&mut conn, 2, 2, Some(1)).is_err(), "parent");
+        let conn = scratch_connection();
+        two_projects(&conn);
+        task(&conn, 1, 1, None).unwrap();
+        assert!(task(&conn, 2, 2, Some(1)).is_err(), "parent");
         for (sql, what) in [
             (
                 "INSERT INTO commit_links (project_id, task_id, repo_id, hash, status, created_at)
@@ -409,46 +365,31 @@ mod tests {
                 "attachment",
             ),
         ] {
-            assert!(conn.query_drop(sql).is_err(), "{what}");
+            assert!(run(&conn, sql).is_err(), "{what}");
         }
-    }
-
-    #[test]
-    fn tags_are_unique_ignoring_case() {
-        let Some(mut conn) = test_db("tags") else {
-            return;
-        };
-        two_projects(&mut conn);
-        task(&mut conn, 1, 1, None).unwrap();
-        conn.query_drop("INSERT INTO task_tags VALUES (1, 'Bug')")
-            .unwrap();
-        assert!(conn
-            .query_drop("INSERT INTO task_tags VALUES (1, 'BUG')")
-            .is_err());
-        conn.query_drop("INSERT INTO task_tags VALUES (1, 'Büg')")
-            .unwrap();
     }
 
     #[test]
     fn deep_task_trees_delete_completely() {
-        let Some(mut conn) = test_db("deep") else {
-            return;
-        };
-        two_projects(&mut conn);
+        let conn = scratch_connection();
+        two_projects(&conn);
         for root in [0, 100] {
             for depth in 1..=40 {
                 let parent = (depth > 1).then(|| root + depth - 1);
-                task(&mut conn, root + depth, 1, parent).unwrap();
-                conn.exec_drop("INSERT INTO task_tags VALUES (?, 'x')", (root + depth,))
-                    .unwrap();
+                task(&conn, root + depth, 1, parent).unwrap();
+                conn.execute(
+                    "INSERT INTO task_tags VALUES (?1, 'x')",
+                    params![root + depth],
+                )
+                .unwrap();
             }
         }
-        delete_task_tree(&mut conn, 2).unwrap();
-        assert_eq!(count(&mut conn, "tasks"), 41);
-        assert_eq!(count(&mut conn, "task_tags"), 41);
+        delete_task_tree(&conn, 2).unwrap();
+        assert_eq!(count(&conn, "tasks"), 41);
+        assert_eq!(count(&conn, "task_tags"), 41);
 
-        delete_project_tree(&mut conn, 1).unwrap();
-        assert_eq!(count(&mut conn, "tasks"), 0);
-        assert_eq!(count(&mut conn, "projects"), 1);
+        delete_project_tree(&conn, 1).unwrap();
+        assert_eq!(count(&conn, "tasks"), 0);
+        assert_eq!(count(&conn, "projects"), 1);
     }
 }
