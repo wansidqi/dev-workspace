@@ -328,7 +328,7 @@ mod tests {
             port: parts.next()?.parse().ok()?,
             user: parts.next()?.into(),
             password: Zeroizing::new(parts.next()?.into()),
-            database: "mysql".into(),
+            database: "information_schema".into(),
             require_tls: false,
         };
         let database = format!("devspace_test_{name}");
