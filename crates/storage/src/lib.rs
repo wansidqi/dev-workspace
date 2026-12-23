@@ -25,6 +25,7 @@ mod sqlite_import;
 mod tasks;
 mod timesheet;
 mod vault;
+mod vault_record;
 
 pub use attachments::AttachmentRepo;
 pub use commit_links::CommitLinkRepo;
@@ -46,7 +47,8 @@ pub use search_content::NoteTextHit;
 pub use sqlite_import::{import_sqlite, SqliteImportReport};
 pub use tasks::TaskRepo;
 pub use timesheet::TimesheetRepo;
-pub use vault::{KeyStore, KeyringStore, MemoryKeyStore, Secret, Vault, VaultError};
+pub use vault::{Secret, Vault, VaultError, VaultRecord, MIN_PASSPHRASE_CHARS};
+pub use vault_record::VaultRepo;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {

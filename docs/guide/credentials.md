@@ -5,9 +5,16 @@ The vault keeps a project's passwords, tokens and keys, encrypted. Open it from 
 ## How they are protected
 
 - Every secret is encrypted with XChaCha20-Poly1305 and a fresh random nonce, and is tied to its project so a copied ciphertext does not open elsewhere.
-- The key lives in your system's keychain (Windows Credential Manager, macOS Keychain or the Linux Secret Service), never in a file.
+- The key is made from your **master passphrase** (with Argon2id). Neither the passphrase nor the key is stored anywhere, so the same passphrase works on any computer that uses your database.
 - Secrets are wiped from memory after use where possible, and are never written to logs or error messages.
 - The vault is always drawn on an opaque surface, never see-through.
+
+## The master passphrase
+
+- The first time, choose a passphrase of at least 12 characters and type it twice.
+- After that the app asks for it once each time it starts, when you first want your credentials. It stays unlocked until you close the app.
+- **If you forget it, your saved secrets cannot be recovered.** There is no reset and no way to change the passphrase yet.
+- A secret saved before the passphrase existed cannot be opened. Edit that credential and type the secret again.
 
 ## Using it
 
@@ -19,6 +26,6 @@ The vault keeps a project's passwords, tokens and keys, encrypted. Open it from 
 
 ## Good to know
 
-- The database holds only the encrypted form. A second computer cannot read your secrets without the vault key from the first one's keychain, and copying it is not built yet. Do not add credentials there before the key is copied. See [Settings and data](topic:settings).
+- The database holds only the encrypted form. A short or common passphrase can be guessed by someone who copies the database, so use a long one.
 - A secret can be up to 32 KiB and a label up to 100 characters.
 - Injecting a credential into a terminal as an environment variable is not available yet.

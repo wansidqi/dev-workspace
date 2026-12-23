@@ -197,7 +197,6 @@ impl CredentialRepo {
 mod tests {
     use super::*;
     use crate::scratch_connection;
-    use crate::vault::MemoryKeyStore;
     use devspace_core::Project;
 
     fn setup() -> (Connection, Vault) {
@@ -206,7 +205,7 @@ mod tests {
             let project = Project::new(devspace_core::ProjectId(id), format!("P{id}"), 0).unwrap();
             crate::ProjectRepo::insert(&conn, &project).unwrap();
         }
-        (conn, Vault::open(&MemoryKeyStore::new()).unwrap())
+        (conn, Vault::from_key(&[1; 32]))
     }
 
     fn meta(id: i64, project: i64, label: &str) -> CredentialMeta {
@@ -310,7 +309,7 @@ mod tests {
         CredentialRepo::insert(&conn, &vault, &meta(1, 1, "a"), "alpha").unwrap();
         CredentialRepo::insert(&conn, &vault, &meta(2, 1, "b"), "beta").unwrap();
 
-        let other = Vault::open(&MemoryKeyStore::new()).unwrap();
+        let other = Vault::from_key(&[2; 32]);
         assert!(CredentialRepo::reveal(&conn, &other, CredentialId(1)).is_err());
 
         // Copy row 1's sealed data over row 2: the binding no longer matches.

@@ -92,7 +92,7 @@ pub struct AppState {
     /// Credential metadata of the selected project (no secret data); see
     /// `state/credentials.rs`.
     pub credentials: Vec<devspace_core::CredentialMeta>,
-    /// Opened on first use so starting the app never touches the keychain.
+    /// Set once the passphrase is entered; kept until the app closes.
     vault: Option<devspace_storage::Vault>,
     /// Kind given to the next note created from the UI; the "new note" rows
     /// show it as a chip that cycles it.

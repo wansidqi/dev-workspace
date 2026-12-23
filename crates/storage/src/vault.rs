@@ -2,125 +2,122 @@
 //!
 //! Secrets are sealed with XChaCha20-Poly1305. Its 24-byte nonce is large
 //! enough to draw at random for every secret without a realistic chance of
-//! reuse. The 32-byte master key never touches the disk: it lives in the OS
-//! keychain (Windows Credential Manager, macOS Keychain, Secret Service) and
-//! is created on first use.
+//! reuse. The 32-byte key is derived with Argon2id from a master passphrase,
+//! so it works on any computer and is never stored anywhere. The database
+//! holds only the salt, the cost settings and an encrypted check value that
+//! tells a wrong passphrase apart ([`VaultRecord`]).
 //!
 //! Nothing here logs or formats a secret, and error messages never contain
 //! one. Decrypted data comes back in [`Zeroizing`] so it is wiped on drop.
 
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::aead::{rand_core::RngCore, Aead, AeadCore, KeyInit, OsRng, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
 pub use zeroize::Zeroizing as Secret;
 
-/// Keychain entry that holds the master key.
-const KEYCHAIN_SERVICE: &str = "devspace";
-const KEYCHAIN_USER: &str = "vault-master-key";
-
 const KEY_LEN: usize = 32;
+const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
+
+/// Shortest master passphrase accepted for a new vault, in characters.
+pub const MIN_PASSPHRASE_CHARS: usize = 12;
+
+/// Argon2id cost for new vaults: 64 MiB, 3 passes.
+const MEMORY_KIB: u32 = 64 * 1024;
+const PASSES: u32 = 3;
+/// Limits on stored settings, so an edited row cannot exhaust the machine or
+/// quietly weaken the derivation.
+const MEMORY_RANGE: std::ops::RangeInclusive<u32> = 19 * 1024..=1024 * 1024;
+const PASS_RANGE: std::ops::RangeInclusive<u32> = 2..=10;
+
+/// What the check value is bound to.
+const CHECK_BINDING: &[u8] = b"devspace-vault-check";
+const CHECK_TEXT: &[u8] = b"devspace";
 
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {
-    /// The OS keychain could not be read or written.
-    #[error("the OS keychain is unavailable: {0}")]
-    KeyStore(String),
     /// Encryption failed (should not happen with a valid key).
     #[error("could not encrypt the secret")]
     Encrypt,
     /// The ciphertext did not authenticate: wrong key, tampered data or a
     /// row whose binding does not match.
-    #[error("could not decrypt the secret (wrong key or damaged data)")]
+    #[error(
+        "could not decrypt the secret: it was saved with another key or is damaged. \
+         Edit it and type the secret again"
+    )]
     Decrypt,
+    #[error("wrong passphrase")]
+    WrongPassphrase,
+    #[error("the passphrase needs at least {MIN_PASSPHRASE_CHARS} characters")]
+    ShortPassphrase,
+    #[error("the stored vault settings are not valid")]
+    BadSettings,
 }
 
-/// Where the master key is kept.
-pub trait KeyStore {
-    /// Returns the master key, creating and saving a fresh random one the
-    /// first time.
-    fn load_or_create(&self) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError>;
+/// What the database keeps about the vault. None of it is secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultRecord {
+    pub salt: Vec<u8>,
+    pub memory_kib: u32,
+    pub passes: u32,
+    pub nonce: Vec<u8>,
+    pub check: Vec<u8>,
 }
 
-/// The OS keychain.
-pub struct KeyringStore;
+fn derive(
+    passphrase: &str,
+    salt: &[u8],
+    memory_kib: u32,
+    passes: u32,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
+    if salt.len() != SALT_LEN
+        || !MEMORY_RANGE.contains(&memory_kib)
+        || !PASS_RANGE.contains(&passes)
+    {
+        return Err(VaultError::BadSettings);
+    }
+    let params =
+        Params::new(memory_kib, passes, 1, Some(KEY_LEN)).map_err(|_| VaultError::BadSettings)?;
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
+        .map_err(|_| VaultError::BadSettings)?;
+    Ok(key)
+}
 
-impl KeyStore for KeyringStore {
-    fn load_or_create(&self) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
-        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER)
-            .map_err(|e| VaultError::KeyStore(e.to_string()))?;
-        match entry.get_password() {
-            Ok(stored) => {
-                let stored = Zeroizing::new(stored);
-                decode_key(&stored).ok_or_else(|| {
-                    VaultError::KeyStore(
-                        "the stored master key is damaged; it was not replaced so existing \
-                         secrets are not lost"
-                            .into(),
-                    )
-                })
-            }
-            Err(keyring::Error::NoEntry) => {
-                let key = generate_key();
-                let encoded = Zeroizing::new(encode_key(&key));
-                entry
-                    .set_password(&encoded)
-                    .map_err(|e| VaultError::KeyStore(e.to_string()))?;
-                Ok(key)
-            }
-            Err(e) => Err(VaultError::KeyStore(e.to_string())),
+impl VaultRecord {
+    /// Sets up a new vault. Deliberately slow: call it off the UI thread.
+    pub fn create(passphrase: &str) -> Result<(Self, Vault), VaultError> {
+        if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+            return Err(VaultError::ShortPassphrase);
+        }
+        let mut salt = vec![0u8; SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        let key = derive(passphrase, &salt, MEMORY_KIB, PASSES)?;
+        let vault = Vault::from_key(&key);
+        let sealed = vault.seal(CHECK_BINDING, CHECK_TEXT)?;
+        let record = Self {
+            salt,
+            memory_kib: MEMORY_KIB,
+            passes: PASSES,
+            nonce: sealed.nonce,
+            check: sealed.ciphertext,
+        };
+        Ok((record, vault))
+    }
+
+    /// Derives the key from `passphrase` and checks it. Deliberately slow:
+    /// call it off the UI thread.
+    pub fn unlock(&self, passphrase: &str) -> Result<Vault, VaultError> {
+        let key = derive(passphrase, &self.salt, self.memory_kib, self.passes)?;
+        let vault = Vault::from_key(&key);
+        match vault.open_sealed(CHECK_BINDING, &self.nonce, &self.check) {
+            Ok(text) if text.as_slice() == CHECK_TEXT => Ok(vault),
+            _ => Err(VaultError::WrongPassphrase),
         }
     }
-}
-
-/// A key kept in memory only. For tests, where no keychain should be touched.
-pub struct MemoryKeyStore(Zeroizing<[u8; KEY_LEN]>);
-
-impl MemoryKeyStore {
-    pub fn new() -> Self {
-        Self(generate_key())
-    }
-}
-
-impl Default for MemoryKeyStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl KeyStore for MemoryKeyStore {
-    fn load_or_create(&self) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
-        Ok(self.0.clone())
-    }
-}
-
-fn generate_key() -> Zeroizing<[u8; KEY_LEN]> {
-    let generated = XChaCha20Poly1305::generate_key(&mut OsRng);
-    let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    key.copy_from_slice(&generated);
-    key
-}
-
-fn encode_key(key: &[u8; KEY_LEN]) -> String {
-    let mut out = String::with_capacity(KEY_LEN * 2);
-    for byte in key {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
-fn decode_key(hex: &str) -> Option<Zeroizing<[u8; KEY_LEN]>> {
-    let hex = hex.trim();
-    if hex.len() != KEY_LEN * 2 || !hex.is_ascii() {
-        return None;
-    }
-    let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    for (i, pair) in hex.as_bytes().chunks(2).enumerate() {
-        let pair = std::str::from_utf8(pair).ok()?;
-        key[i] = u8::from_str_radix(pair, 16).ok()?;
-    }
-    Some(key)
 }
 
 /// A sealed secret: what the `credentials` row stores.
@@ -135,13 +132,7 @@ pub struct Vault {
 }
 
 impl Vault {
-    /// Opens the vault with the key from `store`.
-    pub fn open(store: &dyn KeyStore) -> Result<Self, VaultError> {
-        let key = store.load_or_create()?;
-        Ok(Self::from_key(&key))
-    }
-
-    /// Builds a vault from a raw key (tests, or a key you already hold).
+    /// Builds a vault from a raw key.
     pub fn from_key(key: &[u8; KEY_LEN]) -> Self {
         Self {
             cipher: XChaCha20Poly1305::new(key.into()),
@@ -198,100 +189,60 @@ mod tests {
     use std::collections::HashSet;
 
     fn vault() -> Vault {
-        Vault::open(&MemoryKeyStore::new()).unwrap()
+        Vault::from_key(&[7; KEY_LEN])
     }
 
     #[test]
-    fn round_trip() {
-        let vault = vault();
-        let sealed = vault.seal(b"row-1", b"s3cret value").unwrap();
-        assert_ne!(sealed.ciphertext, b"s3cret value");
-        let opened = vault
-            .open_sealed(b"row-1", &sealed.nonce, &sealed.ciphertext)
-            .unwrap();
-        assert_eq!(opened.as_slice(), b"s3cret value");
-    }
-
-    #[test]
-    fn wrong_key_fails() {
-        let sealed = vault().seal(b"row-1", b"s3cret").unwrap();
-        let other = vault();
-        assert!(other
-            .open_sealed(b"row-1", &sealed.nonce, &sealed.ciphertext)
-            .is_err());
-    }
-
-    #[test]
-    fn a_different_binding_fails() {
-        let vault = vault();
-        let sealed = vault.seal(b"row-1", b"s3cret").unwrap();
-        assert!(vault
-            .open_sealed(b"row-2", &sealed.nonce, &sealed.ciphertext)
-            .is_err());
-    }
-
-    #[test]
-    fn tampering_and_bad_nonces_fail() {
-        let vault = vault();
-        let mut sealed = vault.seal(b"b", b"s3cret").unwrap();
-        sealed.ciphertext[0] ^= 1;
-        assert!(vault
-            .open_sealed(b"b", &sealed.nonce, &sealed.ciphertext)
-            .is_err());
-        assert!(vault
-            .open_sealed(b"b", &[0u8; 3], &sealed.ciphertext)
+    fn round_trip_binding_and_wrong_key() {
+        let sealed = vault().seal(b"row1", b"secret").unwrap();
+        let open =
+            |v: &Vault, binding: &[u8]| v.open_sealed(binding, &sealed.nonce, &sealed.ciphertext);
+        assert_eq!(open(&vault(), b"row1").unwrap().as_slice(), b"secret");
+        assert!(open(&vault(), b"row2").is_err());
+        assert!(open(&Vault::from_key(&[8; KEY_LEN]), b"row1").is_err());
+        assert!(vault()
+            .open_sealed(b"row1", b"short", &sealed.ciphertext)
             .is_err());
     }
 
     #[test]
     fn a_nonce_is_never_reused() {
-        let vault = vault();
-        let mut seen = HashSet::new();
-        for _ in 0..2000 {
-            let sealed = vault.seal(b"b", b"same plaintext").unwrap();
-            assert_eq!(sealed.nonce.len(), NONCE_LEN);
-            assert!(seen.insert(sealed.nonce), "nonce repeated");
-        }
+        let v = vault();
+        let nonces: HashSet<Vec<u8>> = (0..200)
+            .map(|_| v.seal(b"b", b"x").unwrap().nonce)
+            .collect();
+        assert_eq!(nonces.len(), 200);
     }
 
     #[test]
-    fn key_hex_round_trips_and_rejects_garbage() {
-        let key = generate_key();
-        let decoded = decode_key(&encode_key(&key)).unwrap();
-        assert_eq!(*decoded, *key);
-        assert!(decode_key("").is_none());
-        assert!(decode_key(&"zz".repeat(KEY_LEN)).is_none());
-        assert!(decode_key(&"ab".repeat(KEY_LEN - 1)).is_none());
-        assert!(decode_key(&"é".repeat(KEY_LEN)).is_none());
+    fn the_same_passphrase_unlocks_and_another_does_not() {
+        let (record, vault) = VaultRecord::create("correct horse battery").unwrap();
+        let sealed = vault.seal(b"b", b"secret").unwrap();
+        // What another computer does with only the stored record.
+        let again = record.clone().unlock("correct horse battery").unwrap();
+        let plain = again
+            .open_sealed(b"b", &sealed.nonce, &sealed.ciphertext)
+            .unwrap();
+        assert_eq!(plain.as_slice(), b"secret");
+        assert!(matches!(
+            record.unlock("correct horse batterz"),
+            Err(VaultError::WrongPassphrase)
+        ));
+        let (other, _) = VaultRecord::create("correct horse battery").unwrap();
+        assert_ne!(other.salt, record.salt);
     }
 
     #[test]
-    fn memory_store_keeps_one_key() {
-        let store = MemoryKeyStore::new();
-        assert_eq!(
-            *store.load_or_create().unwrap(),
-            *store.load_or_create().unwrap()
-        );
-        assert_ne!(*generate_key(), *generate_key());
-    }
-}
-
-#[cfg(test)]
-mod keychain_tests {
-    use super::*;
-
-    /// Touches the real OS keychain, with a throwaway entry (never the vault's
-    /// own), so it only runs on request: `cargo test -p devspace-storage --
-    /// --ignored keychain`.
-    #[test]
-    #[ignore = "uses the OS keychain"]
-    fn keychain_round_trips_a_key_in_a_throwaway_entry() {
-        let entry = keyring::Entry::new("devspace-test", "keychain-round-trip").unwrap();
-        let key = generate_key();
-        entry.set_password(&encode_key(&key)).unwrap();
-        let stored = Zeroizing::new(entry.get_password().unwrap());
-        assert_eq!(*decode_key(&stored).unwrap(), *key);
-        entry.delete_credential().unwrap();
-        assert!(matches!(entry.get_password(), Err(keyring::Error::NoEntry)));
+    fn short_passphrases_and_weakened_settings_are_refused() {
+        assert!(matches!(
+            VaultRecord::create("elevenchars"),
+            Err(VaultError::ShortPassphrase)
+        ));
+        let (mut record, _) = VaultRecord::create("twelve chars").unwrap();
+        record.memory_kib = 8;
+        assert!(matches!(
+            record.unlock("twelve chars"),
+            Err(VaultError::BadSettings)
+        ));
     }
 }

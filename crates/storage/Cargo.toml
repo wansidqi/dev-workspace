@@ -19,6 +19,7 @@ mysql = { version = "28", default-features = false, features = ["minimal-rust", 
 rusty-s3 = "0.12"
 ureq = "2"
 url = "2"
+argon2 = "0.5"
 
 # keyring 3 has no default backends; pick the native keychain per OS.
 [target.'cfg(windows)'.dependencies]

@@ -11,7 +11,7 @@ use crate::theme::TypeScale;
 use std::time::Duration;
 
 use devspace_core::{CredentialId, CredentialKind, CredentialMeta, ProjectId};
-use devspace_storage::Secret;
+use devspace_storage::{Secret, VaultRecord};
 use gpui::{
     div, prelude::*, px, ClipboardItem, Context, Entity, FocusHandle, SharedString, Window,
 };
@@ -43,6 +43,11 @@ pub struct CredentialsPanel {
     username_input: Entity<TextInput>,
     host_input: Entity<TextInput>,
     value_input: Entity<TextInput>,
+    passphrase_input: Entity<TextInput>,
+    /// The passphrase typed again, when choosing one.
+    repeat_input: Entity<TextInput>,
+    /// The key is being derived.
+    unlocking: bool,
     /// The name, username and host inputs shown in place of a row's text
     /// while editing it. Separate from the add form so that stays put.
     rename_input: Entity<TextInput>,
@@ -84,6 +89,21 @@ impl CredentialsPanel {
         let host_input = plain(cx, "Host, IP or link (optional)");
         let value_input = plain(cx, "Secret value");
         value_input.update(cx, |input, _| input.masked = true);
+        let passphrase_input = plain(cx, "Master passphrase");
+        let repeat_input = plain(cx, "Type it again");
+        for input in [&passphrase_input, &repeat_input] {
+            input.update(cx, |input, _| input.masked = true);
+            let me = cx.weak_entity();
+            input.update(cx, |input, _| {
+                input.on_confirm = Some(Box::new(move |_text, window, cx| {
+                    let me = me.clone();
+                    // Deferred: this input is mid-update and gets reset.
+                    window.defer(cx, move |window, cx| {
+                        me.update(cx, |this, cx| this.unlock(window, cx)).ok();
+                    });
+                }));
+            });
+        }
         let rename_input = plain(cx, "Label");
         let edit_username = plain(cx, "Username (optional)");
         let edit_host = plain(cx, "Host, IP or link (optional)");
@@ -138,6 +158,9 @@ impl CredentialsPanel {
             username_input,
             host_input,
             value_input,
+            passphrase_input,
+            repeat_input,
+            unlocking: false,
             rename_input,
             edit_username,
             edit_host,
@@ -266,6 +289,136 @@ impl CredentialsPanel {
             Err(message) => self.notice = Some((message, true)),
         }
         cx.notify();
+    }
+
+    /// Derives the key from the typed passphrase, off the UI thread.
+    fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unlocking {
+            return;
+        }
+        let record = match self.state.read(cx).vault_record() {
+            Ok(record) => record,
+            Err(message) => {
+                self.notice = Some((message, true));
+                cx.notify();
+                return;
+            }
+        };
+        let passphrase = Secret::new(self.passphrase_input.read(cx).content.to_string());
+        if passphrase.is_empty() {
+            return;
+        }
+        if record.is_none() {
+            let repeat = Secret::new(self.repeat_input.read(cx).content.to_string());
+            if repeat.is_empty() {
+                let handle = self.repeat_input.read(cx).focus_handle.clone();
+                window.focus(&handle, cx);
+                return;
+            }
+            if *repeat != *passphrase {
+                self.notice = Some(("The two passphrases differ".into(), true));
+                cx.notify();
+                return;
+            }
+        }
+        self.unlocking = true;
+        self.notice = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match record {
+                        Some(record) => record.unlock(&passphrase).map(|vault| (vault, None)),
+                        None => VaultRecord::create(&passphrase)
+                            .map(|(record, vault)| (vault, Some(record))),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.unlocking = false;
+                let opened = result.map_err(|e| e.to_string()).and_then(|(vault, new)| {
+                    this.state
+                        .update(cx, |state, _| state.open_vault(vault, new.as_ref()))
+                });
+                match opened {
+                    Ok(()) => {
+                        for input in [&this.passphrase_input, &this.repeat_input] {
+                            input.update(cx, |i, cx| i.reset(window, cx));
+                        }
+                        this.notice = Some(("Vault unlocked".into(), false));
+                    }
+                    Err(message) => this.notice = Some((message, true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for the passphrase, or has the user choose one the first time.
+    fn unlock_form(&self, choosing: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let (title, hint) = if choosing {
+            (
+                "Choose a master passphrase",
+                "At least 12 characters. It unlocks your credentials on every computer and is \
+                 not stored anywhere: if you forget it, they cannot be recovered.",
+            )
+        } else {
+            (
+                "Vault locked",
+                "Enter your master passphrase. It is asked once each time the app starts.",
+            )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .max_w(px(720.0))
+            .gap(theme.space_3)
+            .p(theme.space_4)
+            .rounded(theme.radius_md)
+            .bg(theme.surface_raised)
+            .border_1()
+            .border_color(theme.border_light)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.space_2)
+                    .child(icon(Icon::Lock, 14.0, theme.accent))
+                    .child(
+                        div()
+                            .t_body()
+                            .t_strong()
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    ),
+            )
+            .child(div().t_small().text_color(theme.text_secondary).child(hint))
+            .child(self.field("PASSPHRASE", &self.passphrase_input))
+            .when(choosing, |el| {
+                el.child(self.field("REPEAT PASSPHRASE", &self.repeat_input))
+            })
+            .child(
+                div().flex().child(
+                    ui::button(
+                        &theme,
+                        "cred-unlock",
+                        ButtonKind::Primary,
+                        Some(Icon::Lock),
+                        if self.unlocking {
+                            "Working…"
+                        } else if choosing {
+                            "Set passphrase"
+                        } else {
+                            "Unlock"
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.unlock(window, cx))),
+                ),
+            )
+            .into_any_element()
     }
 
     fn reveal(&mut self, id: CredentialId, cx: &mut Context<Self>) {
@@ -812,7 +965,11 @@ impl CredentialsPanel {
 
 impl gpui::Focusable for CredentialsPanel {
     fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
-        self.label_input.read(cx).focus_handle.clone()
+        if self.state.read(cx).vault_unlocked() {
+            self.label_input.read(cx).focus_handle.clone()
+        } else {
+            self.passphrase_input.read(cx).focus_handle.clone()
+        }
     }
 }
 
@@ -836,6 +993,9 @@ impl Render for CredentialsPanel {
             self.epoch += 1;
         }
         let kind = self.kind;
+        let unlocked = self.state.read(cx).vault_unlocked();
+        // Only looked up while locked, to word the form.
+        let choosing = !unlocked && matches!(self.state.read(cx).vault_record(), Ok(None));
 
         div()
             .flex()
@@ -901,8 +1061,8 @@ impl Render for CredentialsPanel {
                                     .t_small()
                                     .text_color(theme.text_secondary)
                                     .child(
-                                        "Encrypted on this computer; the key is kept in your OS keychain. \
-                                         Values are never logged and are not part of project exports. \
+                                        "Encrypted with a key made from your master passphrase, which is not \
+                                         stored anywhere. Values are never logged. \
                                          The pencil beside a name edits it in place: name, username, \
                                          host or link, and a new password if you type one. \
                                          Username and host are not encrypted.",
@@ -919,12 +1079,16 @@ impl Render for CredentialsPanel {
                         ))
                     })
                     .when(project.is_some(), |el| {
-                        el.child(self.add_form(kind, cx))
+                        el.child(if unlocked {
+                            self.add_form(kind, cx)
+                        } else {
+                            self.unlock_form(choosing, cx)
+                        })
                     })
                     .when_some(self.notice.clone(), |el, (message, is_error)| {
                         el.child(ui::notice(&theme, message, is_error))
                     })
-                    .when(project.is_some() && creds.is_empty(), |el| {
+                    .when(unlocked && project.is_some() && creds.is_empty(), |el| {
                         el.child(ui::empty_state(
                             &theme,
                             Icon::Key,

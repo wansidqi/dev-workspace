@@ -8,19 +8,37 @@
 use super::{now, AppState};
 use devspace_core::{CredentialId, CredentialKind, CredentialMeta};
 use devspace_storage::new_id;
-use devspace_storage::{CredentialRepo, KeyringStore, Secret, Vault};
+use devspace_storage::{CredentialRepo, Secret, Vault, VaultRecord, VaultRepo};
 
 impl AppState {
-    /// The unlocked vault, opened on first use (this is what reads or creates
-    /// the master key in the OS keychain).
-    fn open_vault(&mut self) -> Result<&Vault, String> {
-        if self.vault.is_none() {
-            let vault = Vault::open(&KeyringStore).map_err(|e| e.to_string())?;
-            self.vault = Some(vault);
-        }
+    /// The unlocked vault, or a message asking for the passphrase.
+    fn unlocked(&self) -> Result<&Vault, String> {
         self.vault
             .as_ref()
-            .ok_or_else(|| "The vault is unavailable".to_string())
+            .ok_or_else(|| "Unlock the vault with your passphrase first".to_string())
+    }
+
+    pub fn vault_unlocked(&self) -> bool {
+        self.vault.is_some()
+    }
+
+    /// The stored vault settings; `None` means no passphrase was set yet.
+    pub fn vault_record(&self) -> Result<Option<VaultRecord>, String> {
+        VaultRepo::load(&self.conn).map_err(|e| e.to_string())
+    }
+
+    /// Keeps the key for the rest of this run. `new_record` is given when the
+    /// passphrase was just chosen, and is saved first.
+    pub fn open_vault(
+        &mut self,
+        vault: Vault,
+        new_record: Option<&VaultRecord>,
+    ) -> Result<(), String> {
+        if let Some(record) = new_record {
+            VaultRepo::create(&self.conn, record).map_err(|e| e.to_string())?;
+        }
+        self.vault = Some(vault);
+        Ok(())
     }
 
     /// Reloads the selected project's credential metadata. Secrets are not read.
@@ -49,11 +67,7 @@ impl AppState {
         let meta = CredentialMeta::new(id, project, label, kind, now())
             .and_then(|m| m.with_contact(username, host))
             .map_err(|e| e.to_string())?;
-        self.open_vault()?;
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| "The vault is unavailable".to_string())?;
+        let vault = self.unlocked()?;
         CredentialRepo::insert(&self.conn, vault, &meta, value).map_err(|e| e.to_string())?;
         self.credentials.push(meta);
         Ok(id)
@@ -65,11 +79,7 @@ impl AppState {
         if !self.credentials.iter().any(|c| c.id == id) {
             return Err("That credential is not in this project".into());
         }
-        self.open_vault()?;
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| "The vault is unavailable".to_string())?;
+        let vault = self.unlocked()?;
         CredentialRepo::reveal(&self.conn, vault, id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "That credential no longer exists".to_string())
@@ -84,11 +94,7 @@ impl AppState {
         if !self.credentials.iter().any(|c| c.id == id) {
             return Err("That credential is not in this project".into());
         }
-        self.open_vault()?;
-        let vault = self
-            .vault
-            .as_ref()
-            .ok_or_else(|| "The vault is unavailable".to_string())?;
+        let vault = self.unlocked()?;
         match CredentialRepo::replace_value(&self.conn, vault, id, value) {
             Ok(true) => Ok(()),
             Ok(false) => Err("That credential no longer exists".into()),
@@ -151,9 +157,9 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devspace_storage::{scratch_connection, MemoryKeyStore, WorkspacePaths};
+    use devspace_storage::{scratch_connection, WorkspacePaths};
 
-    /// A state with a throwaway in-memory key, so no test touches the keychain.
+    /// A state already unlocked with a throwaway key.
     fn state() -> AppState {
         let conn = scratch_connection();
         let root = std::env::temp_dir().join("devspace-credentials-test-unused");
@@ -162,9 +168,23 @@ mod tests {
             WorkspacePaths::new(root),
             std::sync::Arc::new(devspace_storage::MemoryObjectStore::default()),
         );
-        state.vault = Some(Vault::open(&MemoryKeyStore::new()).unwrap());
+        state.vault = Some(Vault::from_key(&[1; 32]));
         state.create_project("P");
         state
+    }
+
+    #[test]
+    fn a_locked_vault_refuses_and_a_new_passphrase_is_saved_once() {
+        let mut state = state();
+        state.vault = None;
+        assert!(state
+            .add_credential("a", CredentialKind::Token, "", "", "x")
+            .is_err());
+        assert!(state.vault_record().unwrap().is_none());
+        let (record, vault) = VaultRecord::create("a long passphrase").unwrap();
+        state.open_vault(vault, Some(&record)).unwrap();
+        assert!(state.vault_unlocked());
+        assert_eq!(state.vault_record().unwrap(), Some(record));
     }
 
     #[test]

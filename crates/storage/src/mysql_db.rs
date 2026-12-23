@@ -15,14 +15,15 @@ use mysql::prelude::Queryable;
 
 /// Numbered, immutable schema steps. MySQL commits each DDL statement on its
 /// own, so every statement must be safe to run again after a failure part way.
-const MIGRATIONS: &[(i64, &[&str])] = &[(
-    1,
-    &[
-        "CREATE TABLE IF NOT EXISTS machines (
+const MIGRATIONS: &[(i64, &[&str])] = &[
+    (
+        1,
+        &[
+            "CREATE TABLE IF NOT EXISTS machines (
             id   CHAR(36) CHARACTER SET ascii NOT NULL PRIMARY KEY,
             name VARCHAR(255) NOT NULL
         )",
-        "CREATE TABLE IF NOT EXISTS projects (
+            "CREATE TABLE IF NOT EXISTS projects (
             id          BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
             name        TEXT NOT NULL,
             description MEDIUMTEXT,
@@ -30,14 +31,14 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             created_at  BIGINT NOT NULL,
             updated_at  BIGINT NOT NULL
         )",
-        "CREATE TABLE IF NOT EXISTS repos (
+            "CREATE TABLE IF NOT EXISTS repos (
             id         BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
             project_id BIGINT NOT NULL,
             name       TEXT NOT NULL,
             UNIQUE KEY (id, project_id),
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS repo_paths (
+            "CREATE TABLE IF NOT EXISTS repo_paths (
             repo_id    BIGINT NOT NULL,
             machine_id CHAR(36) CHARACTER SET ascii NOT NULL,
             path       TEXT NOT NULL,
@@ -45,7 +46,7 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             FOREIGN KEY (repo_id) REFERENCES repos(id) ON DELETE CASCADE,
             FOREIGN KEY (machine_id) REFERENCES machines(id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS project_folders (
+            "CREATE TABLE IF NOT EXISTS project_folders (
             project_id BIGINT NOT NULL,
             machine_id CHAR(36) CHARACTER SET ascii NOT NULL,
             path       TEXT NOT NULL,
@@ -53,7 +54,7 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
             FOREIGN KEY (machine_id) REFERENCES machines(id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS tasks (
+            "CREATE TABLE IF NOT EXISTS tasks (
             id         BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
             project_id BIGINT NOT NULL,
             parent_id  BIGINT,
@@ -69,14 +70,14 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             FOREIGN KEY (parent_id, project_id)
                 REFERENCES tasks(id, project_id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS task_tags (
+            "CREATE TABLE IF NOT EXISTS task_tags (
             task_id BIGINT NOT NULL,
             tag     VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci NOT NULL,
             PRIMARY KEY (task_id, tag),
             KEY (tag),
             FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS notes (
+            "CREATE TABLE IF NOT EXISTS notes (
             id         BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
             project_id BIGINT NOT NULL,
             task_id    BIGINT,
@@ -90,7 +91,7 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             FOREIGN KEY (task_id, project_id)
                 REFERENCES tasks(id, project_id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS attachments (
+            "CREATE TABLE IF NOT EXISTS attachments (
             id         BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
             project_id BIGINT NOT NULL,
             task_id    BIGINT,
@@ -102,7 +103,7 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             FOREIGN KEY (task_id, project_id)
                 REFERENCES tasks(id, project_id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS credentials (
+            "CREATE TABLE IF NOT EXISTS credentials (
             id         BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
             project_id BIGINT NOT NULL,
             label      TEXT NOT NULL,
@@ -114,7 +115,7 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             created_at BIGINT NOT NULL,
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS commit_links (
+            "CREATE TABLE IF NOT EXISTS commit_links (
             id         BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
             project_id BIGINT NOT NULL,
             task_id    BIGINT NOT NULL,
@@ -131,7 +132,7 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             FOREIGN KEY (repo_id, project_id)
                 REFERENCES repos(id, project_id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS task_issue_links (
+            "CREATE TABLE IF NOT EXISTS task_issue_links (
             task_id        BIGINT NOT NULL PRIMARY KEY,
             project_id     BIGINT NOT NULL,
             repo_id        BIGINT NOT NULL,
@@ -144,7 +145,7 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             FOREIGN KEY (repo_id, project_id)
                 REFERENCES repos(id, project_id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS run_commands (
+            "CREATE TABLE IF NOT EXISTS run_commands (
             id         BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
             project_id BIGINT NOT NULL,
             name       TEXT NOT NULL,
@@ -152,7 +153,7 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             cwd        TEXT,
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS timesheet_settings (
+            "CREATE TABLE IF NOT EXISTS timesheet_settings (
             id                   TINYINT NOT NULL PRIMARY KEY CHECK (id = 1),
             name                 TEXT NOT NULL,
             role                 TEXT NOT NULL,
@@ -165,11 +166,11 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             est_per_extra_day    DOUBLE NOT NULL,
             est_max_per_day      DOUBLE NOT NULL
         )",
-        "CREATE TABLE IF NOT EXISTS timesheet_reports (
+            "CREATE TABLE IF NOT EXISTS timesheet_reports (
             month   VARCHAR(16) NOT NULL PRIMARY KEY,
             remarks MEDIUMTEXT NOT NULL
         )",
-        "CREATE TABLE IF NOT EXISTS timesheet_rows (
+            "CREATE TABLE IF NOT EXISTS timesheet_rows (
             id         BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
             project_id BIGINT NOT NULL,
             month      VARCHAR(16) NOT NULL,
@@ -184,7 +185,7 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             UNIQUE KEY (project_id, month, `key`),
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         )",
-        "CREATE TABLE IF NOT EXISTS timesheet_commits (
+            "CREATE TABLE IF NOT EXISTS timesheet_commits (
             row_id  BIGINT NOT NULL,
             repo    VARCHAR(255) NOT NULL,
             hash    VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -194,8 +195,21 @@ const MIGRATIONS: &[(i64, &[&str])] = &[(
             PRIMARY KEY (row_id, repo, hash),
             FOREIGN KEY (row_id) REFERENCES timesheet_rows(id) ON DELETE CASCADE
         )",
-    ],
-)];
+        ],
+    ),
+    (
+        // The salt and check value of the passphrase-derived credentials key.
+        2,
+        &["CREATE TABLE IF NOT EXISTS vault (
+        id          TINYINT NOT NULL PRIMARY KEY CHECK (id = 1),
+        salt        VARBINARY(64) NOT NULL,
+        memory_kib  INT UNSIGNED NOT NULL,
+        passes      INT UNSIGNED NOT NULL,
+        nonce       VARBINARY(64) NOT NULL,
+        check_value VARBINARY(128) NOT NULL
+    )"],
+    ),
+];
 
 /// How long to wait for another machine that is migrating.
 const MIGRATION_LOCK_SECONDS: u32 = 60;
