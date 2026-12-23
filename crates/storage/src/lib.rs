@@ -8,7 +8,9 @@ mod github_token;
 mod import;
 mod issue_links;
 mod migrations;
+mod mysql_db;
 mod notes;
+mod objects;
 mod paths;
 mod project_folders;
 mod projects;
@@ -28,7 +30,11 @@ pub use github_token::{clear_github_token, load_github_token, save_github_token}
 pub use import::{import_project, import_project_with_limits, ImportLimits, ImportReport};
 pub use issue_links::IssueLinkRepo;
 pub use migrations::{run_migrations, run_migrations_with_backup};
+pub use mysql_db::{
+    connect_mysql, delete_project_tree, delete_task_tree, run_mysql_migrations, MysqlConfig,
+};
 pub use notes::NoteRepo;
+pub use objects::{MemoryObjectStore, ObjectStore, S3Config, S3ObjectStore};
 pub use paths::WorkspacePaths;
 pub use project_folders::ProjectFolderRepo;
 pub use projects::ProjectRepo;
@@ -49,6 +55,11 @@ use rusqlite::Connection;
 pub enum StorageError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("mysql error: {0}")]
+    Mysql(#[from] mysql::Error),
+    /// Carries no URL or key: signed requests would leak credentials.
+    #[error("object storage error: {0}")]
+    ObjectStore(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
