@@ -13,3 +13,4 @@ Thumbs.db
 
 # Dated release builds (scripts/release.ps1)
 /releases
+.env
