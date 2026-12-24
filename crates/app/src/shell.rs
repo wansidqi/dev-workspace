@@ -17,6 +17,7 @@ impl Root {
     /// The bar drags the window; the field opts out with `occlude`.
     pub(crate) fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let signed_in = self.state.read(cx).current_user.is_some();
         let drag = div()
             .flex()
             .flex_1()
@@ -51,8 +52,8 @@ impl Root {
                             .child("devspace"),
                     ),
             )
-            .child(
-                div().flex().flex_1().justify_center().child(
+            .child(div().flex().flex_1().justify_center().when(signed_in, |d| {
+                d.child(
                     div()
                         .id("titlebar-search")
                         .occlude()
@@ -81,8 +82,8 @@ impl Root {
                                 .child("Search or run a command"),
                         )
                         .child(kbd(&theme, "Ctrl K")),
-                ),
-            );
+                )
+            }));
         // Window controls are siblings of the drag region, not children: the
         // hit test returns the first matching control area, so a drag region
         // around them would swallow their clicks.

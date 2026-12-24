@@ -24,12 +24,15 @@ mod search_content;
 mod sqlite_import;
 mod tasks;
 mod timesheet;
+mod users;
 mod vault;
 mod vault_record;
 
 pub use attachments::AttachmentRepo;
 pub use commit_links::CommitLinkRepo;
-pub use config::{new_id, object_key, scratch_connection, Storage};
+pub use config::{
+    new_id, object_key, save_google_credentials, scratch_connection, GoogleCredentials, Storage,
+};
 pub use credentials::CredentialRepo;
 pub use db::{Connection, MysqlConfig};
 pub use github_token::{clear_github_token, load_github_token, save_github_token};
@@ -47,6 +50,8 @@ pub use search_content::NoteTextHit;
 pub use sqlite_import::{import_sqlite, SqliteImportReport};
 pub use tasks::TaskRepo;
 pub use timesheet::TimesheetRepo;
+pub use users::{User, UserRepo};
+
 pub use vault::{Secret, Vault, VaultError, VaultRecord, PIN_DIGITS};
 pub use vault_record::VaultRepo;
 

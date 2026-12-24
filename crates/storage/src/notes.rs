@@ -7,9 +7,10 @@ pub struct NoteRepo;
 
 impl NoteRepo {
     pub fn insert(conn: &Connection, note: &Note) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
-            "INSERT INTO notes (id, project_id, task_id, kind, title, object_key, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO notes (id, project_id, task_id, kind, title, object_key, updated_at, user_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 note.id.0,
                 note.project_id.0,
@@ -18,15 +19,17 @@ impl NoteRepo {
                 note.title,
                 note.file_path,
                 note.updated_at,
+                user,
             ],
         )?;
         Ok(())
     }
 
     pub fn update(conn: &Connection, note: &Note) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
             "UPDATE notes SET task_id = ?2, kind = ?3, title = ?4, object_key = ?5, updated_at = ?6
-             WHERE id = ?1",
+             WHERE id = ?1 AND user_id = ?7",
             params![
                 note.id.0,
                 note.task_id.map(|id| id.0),
@@ -34,16 +37,18 @@ impl NoteRepo {
                 note.title,
                 note.file_path,
                 note.updated_at,
+                user,
             ],
         )?;
         Ok(())
     }
 
     pub fn get(conn: &Connection, id: NoteId) -> Result<Option<Note>, StorageError> {
+        let user = conn.user_id()?;
         conn.query_opt(
             "SELECT id, project_id, task_id, kind, title, object_key, updated_at
-             FROM notes WHERE id = ?1",
-            params![id.0],
+             FROM notes WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
             Self::from_row,
         )
     }
@@ -52,27 +57,33 @@ impl NoteRepo {
         conn: &Connection,
         project_id: ProjectId,
     ) -> Result<Vec<Note>, StorageError> {
+        let user = conn.user_id()?;
         let rows = conn.query(
             "SELECT id, project_id, task_id, kind, title, object_key, updated_at
-             FROM notes WHERE project_id = ?1 ORDER BY updated_at DESC",
-            params![project_id.0],
+             FROM notes WHERE project_id = ?1 AND user_id = ?2 ORDER BY updated_at DESC",
+            params![project_id.0, user],
             Self::from_row,
         )?;
         Ok(rows)
     }
 
     pub fn list_for_task(conn: &Connection, task_id: TaskId) -> Result<Vec<Note>, StorageError> {
+        let user = conn.user_id()?;
         let rows = conn.query(
             "SELECT id, project_id, task_id, kind, title, object_key, updated_at
-             FROM notes WHERE task_id = ?1 ORDER BY updated_at DESC",
-            params![task_id.0],
+             FROM notes WHERE task_id = ?1 AND user_id = ?2 ORDER BY updated_at DESC",
+            params![task_id.0, user],
             Self::from_row,
         )?;
         Ok(rows)
     }
 
     pub fn delete(conn: &Connection, id: NoteId) -> Result<(), StorageError> {
-        conn.execute("DELETE FROM notes WHERE id = ?1", params![id.0])?;
+        let user = conn.user_id()?;
+        conn.execute(
+            "DELETE FROM notes WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
+        )?;
         Ok(())
     }
 

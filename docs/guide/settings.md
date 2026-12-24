@@ -2,6 +2,12 @@
 
 Open **Settings** from the sidebar, with `Ctrl+,`, or from the palette. Changes apply at once and are remembered.
 
+## Account
+
+The **Account** section shows the Google account you are signed in with and a **Sign out** button. Signing out stops the terminals and run commands of that account, locks the credentials vault, clears what was loaded in memory and returns to the sign-in screen. Signing in with another Google account shows only that account's projects, tasks, notes, files, credentials and timesheet. See [Getting started](topic:getting-started).
+
+Google sign-in uses an OAuth **Desktop app** client. Enter its client id and secret on the sign-in screen (they are saved to your system keychain), or set `google_client_id` and `google_client_secret` in `.env` or `storage.txt`. Values in `.env` take priority over `storage.txt` and the keychain. The app opens a loopback address (`http://127.0.0.1:<port>`) for Google's redirect; no separate redirect URI needs to be registered for a Desktop app client.
+
 ## Appearance
 
 - **Theme.** Dark (the default), Light, or Follow system. Cycling it is also a palette command.
@@ -29,15 +35,15 @@ Both must be running when you start the app, or it will not open.
 
 Settings → Data shows the local data folder, with a **Show in folder** button. Inside it:
 
-- `storage.txt`: the server addresses and user names, as `key=value` lines. Edit it and restart the app to use other servers. A MySQL server that is not on this computer must use TLS with a certificate this computer trusts. If the connection is already encrypted by a VPN such as Tailscale, you can add `mysql_tls=off`. Never do that over the open internet or a shared network. Passwords are not in this file: unless `.env` gives them, they are read from your system keychain (service `devspace`, accounts `mysql` and `s3`). There is no screen for these settings yet.
+- `storage.txt`: the server addresses and user names, as `key=value` lines. Edit it and restart the app to use other servers. A MySQL server that is not on this computer must use TLS with a certificate this computer trusts. If the connection is already encrypted by a VPN such as Tailscale, you can add `mysql_tls=off`. Never do that over the open internet or a shared network. Passwords are not in this file: unless `.env` gives them, they are read from your system keychain (service `devspace`, accounts `mysql` and `s3`). Google OAuth values may also be set here as `google_client_id` and `google_client_secret`. There is no screen for these server settings yet.
 - `.env`: optional. Values here override `storage.txt` and the keychain, using names such as `MYSQL_HOST`, `MYSQL_USER` and `MYSQL_PASSWORD`. Blank lines are ignored. A password written here is stored as plain text, so the keychain is safer.
 - `machine-id`: identifies this computer.
-- `settings.txt`: the settings on this page.
+- `settings.txt`: the settings on this page, including the Google account remembered on this computer (`google_sub`). Clearing that value or clicking **Sign out** asks you to sign in again.
 - `cache/`: copies of attachments you opened.
 
 ## Several computers
 
-Computers that use the same database share projects, tasks and notes. A change made elsewhere shows when you next select the project. If two computers edit the same note, the last save wins.
+Accounts are shared through the database: sign in with the same Google account on another computer and you see the same projects, tasks and notes. Each account's data is separate from other Google accounts using the same servers. A change made elsewhere shows when you next select the project. If two computers edit the same note, the last save wins.
 
 - Repository paths and project folders belong to each computer. A repository linked elsewhere shows as unreadable; there is no way yet to set its path without linking it again, which removes its commit mappings.
 - Saved credentials open on every computer with your PIN. See [Credentials vault](topic:credentials).

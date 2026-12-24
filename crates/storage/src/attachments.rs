@@ -17,10 +17,11 @@ impl AttachmentRepo {
         attachment: &Attachment,
         size_bytes: u64,
     ) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         if let Some(task_id) = attachment.task_id {
             let task_project: Option<i64> = conn.query_opt(
-                "SELECT project_id FROM tasks WHERE id = ?1",
-                params![task_id.0],
+                "SELECT project_id FROM tasks WHERE id = ?1 AND user_id = ?2",
+                params![task_id.0, user],
                 |row| row.get(0),
             )?;
             if task_project != Some(attachment.project_id.0) {
@@ -30,8 +31,8 @@ impl AttachmentRepo {
             }
         }
         conn.execute(
-            "INSERT INTO attachments (id, project_id, task_id, name, object_key, size_bytes, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO attachments (id, project_id, task_id, name, object_key, size_bytes, created_at, user_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 attachment.id.0,
                 attachment.project_id.0,
@@ -40,15 +41,17 @@ impl AttachmentRepo {
                 attachment.file_path,
                 size_bytes,
                 attachment.created_at,
+                user,
             ],
         )?;
         Ok(())
     }
 
     pub fn get(conn: &Connection, id: AttachmentId) -> Result<Option<Attachment>, StorageError> {
+        let user = conn.user_id()?;
         conn.query_opt(
-            &format!("SELECT {COLUMNS} FROM attachments WHERE id = ?1"),
-            params![id.0],
+            &format!("SELECT {COLUMNS} FROM attachments WHERE id = ?1 AND user_id = ?2"),
+            params![id.0, user],
             from_row,
         )
     }
@@ -59,29 +62,35 @@ impl AttachmentRepo {
         conn: &Connection,
         project: ProjectId,
     ) -> Result<Vec<Attachment>, StorageError> {
+        let user = conn.user_id()?;
         let rows = conn.query(
             &format!(
-                "SELECT {COLUMNS} FROM attachments WHERE project_id = ?1 ORDER BY created_at, id"
+                "SELECT {COLUMNS} FROM attachments WHERE project_id = ?1 AND user_id = ?2 ORDER BY created_at, id"
             ),
-            params![project.0],
+            params![project.0, user],
             from_row,
         )?;
         Ok(rows)
     }
 
     pub fn list_for_task(conn: &Connection, task: TaskId) -> Result<Vec<Attachment>, StorageError> {
+        let user = conn.user_id()?;
         let rows = conn.query(
             &format!(
-                "SELECT {COLUMNS} FROM attachments WHERE task_id = ?1 ORDER BY created_at, id"
+                "SELECT {COLUMNS} FROM attachments WHERE task_id = ?1 AND user_id = ?2 ORDER BY created_at, id"
             ),
-            params![task.0],
+            params![task.0, user],
             from_row,
         )?;
         Ok(rows)
     }
 
     pub fn delete(conn: &Connection, id: AttachmentId) -> Result<(), StorageError> {
-        conn.execute("DELETE FROM attachments WHERE id = ?1", params![id.0])?;
+        let user = conn.user_id()?;
+        conn.execute(
+            "DELETE FROM attachments WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
+        )?;
         Ok(())
     }
 }

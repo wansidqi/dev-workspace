@@ -166,6 +166,15 @@ impl TerminalPanel {
         self.by_project.get(&project).map_or(0, |p| p.tabs.len())
     }
 
+    /// Ends every shell and forgets all tabs (signing out or switching user).
+    pub fn close_all(&mut self, cx: &mut Context<Self>) {
+        // Dropping each TerminalView drops its PtySession and kills the shell.
+        self.by_project.clear();
+        self.renaming = None;
+        self.current = self.state.read(cx).selected_project.map(|id| id.0);
+        cx.notify();
+    }
+
     /// Opens a first terminal for the current project if it has none.
     pub fn ensure_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let empty = self

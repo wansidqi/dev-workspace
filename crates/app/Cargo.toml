@@ -12,6 +12,7 @@ devspace-core = { path = "../core" }
 devspace-storage = { path = "../storage" }
 devspace-git = { path = "../git" }
 devspace-github = { path = "../github" }
+devspace-google = { path = "../google" }
 devspace-terminal = { path = "../terminal" }
 devspace-runner = { path = "../runner" }
 rusqlite = { version = "0.31", features = ["bundled"] }

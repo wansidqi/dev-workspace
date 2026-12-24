@@ -72,8 +72,9 @@ fn like_clauses(column: &str, count: usize) -> String {
         .collect()
 }
 
-fn bind(pats: Vec<String>, limit: usize) -> Vec<mysql::Value> {
+fn bind(pats: Vec<String>, user: i64, limit: usize) -> Vec<mysql::Value> {
     let mut values: Vec<mysql::Value> = pats.into_iter().map(Into::into).collect();
+    values.push(user.into());
     values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
     values
 }
@@ -87,17 +88,19 @@ impl TaskRepo {
         text: &str,
         limit: usize,
     ) -> Result<Vec<TaskHit>, StorageError> {
+        let user = conn.user_id()?;
         let pats = patterns(text);
         let sql = format!(
             "SELECT t.id, t.project_id, p.name, t.title
              FROM tasks t JOIN projects p ON p.id = t.project_id
-             WHERE p.archived = 0{}
+             WHERE p.archived = 0{} AND p.user_id = ?{}
              ORDER BY t.updated_at DESC, t.id DESC LIMIT ?{}",
             like_clauses("t.title", pats.len()),
-            pats.len() + 1
+            pats.len() + 1,
+            pats.len() + 2
         );
 
-        let rows = conn.query(&sql, bind(pats, limit), |row| {
+        let rows = conn.query(&sql, bind(pats, user, limit), |row| {
             Ok(TaskHit {
                 task_id: TaskId(row.get(0)?),
                 project_id: ProjectId(row.get(1)?),
@@ -119,17 +122,19 @@ impl NoteRepo {
         text: &str,
         limit: usize,
     ) -> Result<Vec<NoteHit>, StorageError> {
+        let user = conn.user_id()?;
         let pats = patterns(text);
         let sql = format!(
             "SELECT n.id, n.project_id, p.name, n.task_id, n.title
              FROM notes n JOIN projects p ON p.id = n.project_id
-             WHERE p.archived = 0{}
+             WHERE p.archived = 0{} AND p.user_id = ?{}
              ORDER BY n.updated_at DESC, n.id DESC LIMIT ?{}",
             like_clauses("n.title", pats.len()),
-            pats.len() + 1
+            pats.len() + 1,
+            pats.len() + 2
         );
 
-        let rows = conn.query(&sql, bind(pats, limit), |row| {
+        let rows = conn.query(&sql, bind(pats, user, limit), |row| {
             Ok(NoteHit {
                 note_id: NoteId(row.get(0)?),
                 project_id: ProjectId(row.get(1)?),

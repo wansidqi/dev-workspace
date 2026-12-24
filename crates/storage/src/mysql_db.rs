@@ -209,6 +209,12 @@ const MIGRATIONS: &[(i64, &[&str])] = &[
         check_value VARBINARY(128) NOT NULL
     )"],
     ),
+    (
+        // Accounts: every user-owned row gets a `user_id`, added by
+        // `migrate_users` because adding a column is not idempotent in SQL.
+        3,
+        &[],
+    ),
 ];
 
 /// How long to wait for another machine that is migrating.
@@ -250,14 +256,290 @@ fn apply_pending(conn: &Connection) -> Result<(), StorageError> {
         if applied.is_some() {
             continue;
         }
-        for statement in *statements {
-            conn.raw().query_drop(statement)?;
+        if *version == 3 {
+            migrate_users(conn)?;
+        } else {
+            for statement in *statements {
+                conn.raw().query_drop(statement)?;
+            }
         }
         conn.execute(
             "INSERT INTO schema_migrations (version) VALUES (?1)",
             params![*version],
         )?;
     }
+    Ok(())
+}
+
+/// True when the current database has `column` in `table`.
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StorageError> {
+    let found: Option<i64> = conn.query_opt(
+        "SELECT 1 FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?1 AND COLUMN_NAME = ?2",
+        params![table, column],
+        |r| r.get(0),
+    )?;
+    Ok(found.is_some())
+}
+
+/// True when `table.id` already auto-increments.
+fn has_auto_increment(conn: &Connection, table: &str) -> Result<bool, StorageError> {
+    let extra: Option<String> = conn.query_opt(
+        "SELECT EXTRA FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?1 AND COLUMN_NAME = 'id'",
+        params![table],
+        |r| r.get(0),
+    )?;
+    Ok(extra.is_some_and(|e| e.to_ascii_lowercase().contains("auto_increment")))
+}
+
+/// Makes `table.id` a big auto-increment key so several users can each have
+/// a row in a table that used to hold a single row.
+fn ensure_auto_increment(conn: &Connection, table: &str) -> Result<(), StorageError> {
+    if !has_auto_increment(conn, table)? {
+        conn.raw().query_drop(format!(
+            "ALTER TABLE `{table}` MODIFY COLUMN id BIGINT NOT NULL AUTO_INCREMENT"
+        ))?;
+    }
+    Ok(())
+}
+
+fn has_index(conn: &Connection, table: &str, index: &str) -> Result<bool, StorageError> {
+    let found: Option<i64> = conn.query_opt(
+        "SELECT 1 FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?1 AND INDEX_NAME = ?2",
+        params![table, index],
+        |r| r.get(0),
+    )?;
+    Ok(found.is_some())
+}
+
+fn has_constraint(conn: &Connection, table: &str, name: &str) -> Result<bool, StorageError> {
+    let found: Option<i64> = conn.query_opt(
+        "SELECT 1 FROM information_schema.TABLE_CONSTRAINTS
+         WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = ?1 AND CONSTRAINT_NAME = ?2",
+        params![table, name],
+        |r| r.get(0),
+    )?;
+    Ok(found.is_some())
+}
+
+fn add_user_column(conn: &Connection, table: &str) -> Result<(), StorageError> {
+    if !has_column(conn, table, "user_id")? {
+        conn.raw().query_drop(format!(
+            "ALTER TABLE `{table}` ADD COLUMN user_id BIGINT NULL"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Adds a named index or unique key when it is missing.
+fn ensure_index(
+    conn: &Connection,
+    table: &str,
+    name: &str,
+    columns: &str,
+) -> Result<(), StorageError> {
+    if !has_index(conn, table, name)? {
+        conn.raw().query_drop(format!(
+            "ALTER TABLE `{table}` ADD UNIQUE KEY `{name}` ({columns})"
+        ))?;
+    }
+    Ok(())
+}
+
+fn ensure_key(
+    conn: &Connection,
+    table: &str,
+    name: &str,
+    columns: &str,
+) -> Result<(), StorageError> {
+    if !has_index(conn, table, name)? {
+        conn.raw().query_drop(format!(
+            "ALTER TABLE `{table}` ADD KEY `{name}` ({columns})"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Adds a named foreign key when it is missing.
+fn ensure_fk(
+    conn: &Connection,
+    table: &str,
+    name: &str,
+    columns: &str,
+    target: &str,
+) -> Result<(), StorageError> {
+    if !has_constraint(conn, table, name)? {
+        conn.raw().query_drop(format!(
+            "ALTER TABLE `{table}` ADD CONSTRAINT `{name}` FOREIGN KEY ({columns}) \
+             REFERENCES {target} ON DELETE CASCADE"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Drops the single-row CHECK constraints so the table can hold one row per
+/// user instead of one row overall.
+fn drop_checks(conn: &Connection, table: &str) -> Result<(), StorageError> {
+    let names: Vec<String> = conn.query(
+        "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS
+         WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = ?1 AND CONSTRAINT_TYPE = 'CHECK'",
+        params![table],
+        |r| r.get(0),
+    )?;
+    for name in names {
+        conn.raw()
+            .query_drop(format!("ALTER TABLE `{table}` DROP CHECK `{name}`"))?;
+    }
+    Ok(())
+}
+
+/// Migration 3: accounts and per-user ownership. Every owned row can be NULL
+/// for data created before accounts existed; the first sign-in claims those
+/// rows (see `users::claim_unowned`). Each statement checks the catalog first
+/// so a run interrupted part way can be repeated safely.
+fn migrate_users(conn: &Connection) -> Result<(), StorageError> {
+    conn.raw().query_drop(
+        "CREATE TABLE IF NOT EXISTS users (
+            id              BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            google_sub      VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            email           VARCHAR(320) NOT NULL,
+            name            TEXT NOT NULL,
+            created_at      BIGINT NOT NULL,
+            last_sign_in_at BIGINT NOT NULL,
+            UNIQUE KEY uq_users_google_sub (google_sub)
+        )",
+    )?;
+
+    add_user_column(conn, "projects")?;
+    ensure_key(conn, "projects", "idx_projects_user", "user_id")?;
+    ensure_index(conn, "projects", "uq_projects_id_user", "id, user_id")?;
+    ensure_fk(conn, "projects", "fk_projects_user", "user_id", "users(id)")?;
+
+    const PROJECT_TABLES: &[&str] = &[
+        "repos",
+        "project_folders",
+        "tasks",
+        "notes",
+        "attachments",
+        "credentials",
+        "commit_links",
+        "task_issue_links",
+        "run_commands",
+        "timesheet_rows",
+    ];
+    for table in PROJECT_TABLES {
+        add_user_column(conn, table)?;
+        ensure_key(conn, table, &format!("idx_{table}_user"), "user_id")?;
+        ensure_fk(
+            conn,
+            table,
+            &format!("fk_{table}_user"),
+            "user_id",
+            "users(id)",
+        )?;
+        ensure_fk(
+            conn,
+            table,
+            &format!("fk_{table}_project_user"),
+            "project_id, user_id",
+            "projects(id, user_id)",
+        )?;
+    }
+
+    ensure_index(conn, "tasks", "uq_tasks_id_user", "id, user_id")?;
+    add_user_column(conn, "task_tags")?;
+    ensure_key(conn, "task_tags", "idx_task_tags_user", "user_id")?;
+    ensure_fk(
+        conn,
+        "task_tags",
+        "fk_task_tags_user",
+        "user_id",
+        "users(id)",
+    )?;
+    ensure_fk(
+        conn,
+        "task_tags",
+        "fk_task_tags_task_user",
+        "task_id, user_id",
+        "tasks(id, user_id)",
+    )?;
+
+    ensure_index(
+        conn,
+        "timesheet_rows",
+        "uq_timesheet_rows_id_user",
+        "id, user_id",
+    )?;
+    add_user_column(conn, "timesheet_commits")?;
+    ensure_key(
+        conn,
+        "timesheet_commits",
+        "idx_timesheet_commits_user",
+        "user_id",
+    )?;
+    ensure_fk(
+        conn,
+        "timesheet_commits",
+        "fk_timesheet_commits_user",
+        "user_id",
+        "users(id)",
+    )?;
+    ensure_fk(
+        conn,
+        "timesheet_commits",
+        "fk_timesheet_commits_row_user",
+        "row_id, user_id",
+        "timesheet_rows(id, user_id)",
+    )?;
+
+    add_user_column(conn, "timesheet_settings")?;
+    drop_checks(conn, "timesheet_settings")?;
+    ensure_auto_increment(conn, "timesheet_settings")?;
+    ensure_index(
+        conn,
+        "timesheet_settings",
+        "uq_timesheet_settings_user",
+        "user_id",
+    )?;
+    ensure_fk(
+        conn,
+        "timesheet_settings",
+        "fk_timesheet_settings_user",
+        "user_id",
+        "users(id)",
+    )?;
+
+    add_user_column(conn, "timesheet_reports")?;
+    if !has_column(conn, "timesheet_reports", "id")? {
+        // The month alone was the key; now each user has their own months.
+        conn.raw().query_drop(
+            "ALTER TABLE timesheet_reports DROP PRIMARY KEY,
+             ADD COLUMN id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+             ADD UNIQUE KEY uq_timesheet_reports_user_month (user_id, month)",
+        )?;
+    }
+    ensure_auto_increment(conn, "timesheet_reports")?;
+    ensure_key(
+        conn,
+        "timesheet_reports",
+        "idx_timesheet_reports_user",
+        "user_id",
+    )?;
+    ensure_fk(
+        conn,
+        "timesheet_reports",
+        "fk_timesheet_reports_user",
+        "user_id",
+        "users(id)",
+    )?;
+
+    add_user_column(conn, "vault")?;
+    drop_checks(conn, "vault")?;
+    ensure_auto_increment(conn, "vault")?;
+    ensure_index(conn, "vault", "uq_vault_user", "user_id")?;
+    ensure_fk(conn, "vault", "fk_vault_user", "user_id", "users(id)")?;
     Ok(())
 }
 
@@ -293,16 +575,44 @@ fn delete_tasks(conn: &Connection, filter: &str, id: i64) -> Result<(), StorageE
     Ok(())
 }
 
-/// Deletes a task and its subtasks.
-pub(crate) fn delete_task_tree(conn: &Connection, task: i64) -> Result<(), StorageError> {
-    conn.transaction(|| delete_tasks(conn, "id = ?1", task))
+/// Deletes a task and its subtasks, if this connection's user owns it.
+pub(crate) fn delete_task_tree(
+    conn: &Connection,
+    task: i64,
+    user: i64,
+) -> Result<(), StorageError> {
+    conn.transaction(|| {
+        let owned: Option<i64> = conn.query_opt(
+            "SELECT id FROM tasks WHERE id = ?1 AND user_id = ?2",
+            params![task, user],
+            |r| r.get(0),
+        )?;
+        if owned.is_some() {
+            delete_tasks(conn, "id = ?1", task)?;
+        }
+        Ok(())
+    })
 }
 
-/// Deletes a project and everything in it, tasks first.
-pub(crate) fn delete_project_tree(conn: &Connection, project: i64) -> Result<(), StorageError> {
+/// Deletes a project and everything in it, tasks first, if owned by the user.
+pub(crate) fn delete_project_tree(
+    conn: &Connection,
+    project: i64,
+    user: i64,
+) -> Result<(), StorageError> {
     conn.transaction(|| {
-        delete_tasks(conn, "project_id = ?1 AND parent_id IS NULL", project)?;
-        conn.execute("DELETE FROM projects WHERE id = ?1", params![project])?;
+        let owned: Option<i64> = conn.query_opt(
+            "SELECT id FROM projects WHERE id = ?1 AND user_id = ?2",
+            params![project, user],
+            |r| r.get(0),
+        )?;
+        if owned.is_some() {
+            delete_tasks(conn, "project_id = ?1 AND parent_id IS NULL", project)?;
+            conn.execute(
+                "DELETE FROM projects WHERE id = ?1 AND user_id = ?2",
+                params![project, user],
+            )?;
+        }
         Ok(())
     })
 }
@@ -329,18 +639,20 @@ mod tests {
         project: i64,
         parent: Option<i64>,
     ) -> Result<usize, StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
-            "INSERT INTO tasks (id, project_id, parent_id, title, status, priority, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 't', 'todo', 'medium', 0, 0)",
-            params![id, project, parent],
+            "INSERT INTO tasks (id, project_id, parent_id, title, status, priority, created_at, updated_at, user_id)
+             VALUES (?1, ?2, ?3, 't', 'todo', 'medium', 0, 0, ?4)",
+            params![id, project, parent, user],
         )
     }
 
     fn two_projects(conn: &Connection) {
-        run(conn, "INSERT INTO projects (id, name, created_at, updated_at) VALUES (1, 'a', 0, 0), (2, 'b', 0, 0)").unwrap();
+        let u = conn.user_id().unwrap();
+        run(conn, &format!("INSERT INTO projects (id, user_id, name, created_at, updated_at) VALUES (1, {u}, 'a', 0, 0), (2, {u}, 'b', 0, 0)")).unwrap();
         run(
             conn,
-            "INSERT INTO repos (id, project_id, name) VALUES (1, 1, 'r'), (2, 2, 's')",
+            &format!("INSERT INTO repos (id, user_id, project_id, name) VALUES (1, {u}, 1, 'r'), (2, {u}, 2, 's')"),
         )
         .unwrap();
     }
@@ -359,50 +671,52 @@ mod tests {
     #[test]
     fn the_database_refuses_cross_project_rows() {
         let conn = scratch_connection();
+        let u = conn.user_id().unwrap();
         two_projects(&conn);
         task(&conn, 1, 1, None).unwrap();
         assert!(task(&conn, 2, 2, Some(1)).is_err(), "parent");
         for (sql, what) in [
             (
-                "INSERT INTO commit_links (project_id, task_id, repo_id, hash, status, created_at)
-                 VALUES (1, 1, 2, 'abc', 'linked', 0)",
+                format!("INSERT INTO commit_links (project_id, task_id, repo_id, hash, status, created_at, user_id)
+                 VALUES (1, 1, 2, 'abc', 'linked', 0, {u})"),
                 "commit link",
             ),
             (
-                "INSERT INTO task_issue_links (task_id, project_id, repo_id, number, issue_id)
-                 VALUES (1, 1, 2, 1, 1)",
+                format!("INSERT INTO task_issue_links (task_id, project_id, repo_id, number, issue_id, user_id)
+                 VALUES (1, 1, 2, 1, 1, {u})"),
                 "issue link",
             ),
             (
-                "INSERT INTO attachments (project_id, task_id, name, object_key, size_bytes, created_at)
-                 VALUES (2, 1, 'a', 'k', 1, 0)",
+                format!("INSERT INTO attachments (project_id, task_id, name, object_key, size_bytes, created_at, user_id)
+                 VALUES (2, 1, 'a', 'k', 1, 0, {u})"),
                 "attachment",
             ),
         ] {
-            assert!(run(&conn, sql).is_err(), "{what}");
+            assert!(run(&conn, &sql).is_err(), "{what}");
         }
     }
 
     #[test]
     fn deep_task_trees_delete_completely() {
         let conn = scratch_connection();
+        let u = conn.user_id().unwrap();
         two_projects(&conn);
         for root in [0, 100] {
             for depth in 1..=40 {
                 let parent = (depth > 1).then(|| root + depth - 1);
                 task(&conn, root + depth, 1, parent).unwrap();
                 conn.execute(
-                    "INSERT INTO task_tags VALUES (?1, 'x')",
-                    params![root + depth],
+                    "INSERT INTO task_tags (task_id, tag, user_id) VALUES (?1, 'x', ?2)",
+                    params![root + depth, u],
                 )
                 .unwrap();
             }
         }
-        delete_task_tree(&conn, 2).unwrap();
+        delete_task_tree(&conn, 2, u).unwrap();
         assert_eq!(count(&conn, "tasks"), 41);
         assert_eq!(count(&conn, "task_tags"), 41);
 
-        delete_project_tree(&conn, 1).unwrap();
+        delete_project_tree(&conn, 1, u).unwrap();
         assert_eq!(count(&conn, "tasks"), 0);
         assert_eq!(count(&conn, "projects"), 1);
     }

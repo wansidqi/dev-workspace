@@ -9,10 +9,11 @@ pub struct TaskRepo;
 
 impl TaskRepo {
     pub fn insert(conn: &Connection, task: &Task) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.transaction(|| {
         conn.execute(
-            "INSERT INTO tasks (id, project_id, parent_id, title, status, priority, due_at, branch, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO tasks (id, project_id, parent_id, title, status, priority, due_at, branch, created_at, updated_at, user_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 task.id.0,
                 task.project_id.0,
@@ -24,6 +25,7 @@ impl TaskRepo {
                 task.branch,
                 task.created_at,
                 task.updated_at,
+                user,
             ],
         )?;
         // A task built in memory with tags keeps them (same transaction, so
@@ -43,11 +45,12 @@ impl TaskRepo {
     }
 
     fn add_tag_in(conn: &Connection, task: TaskId, tag: &str) -> Result<bool, StorageError> {
+        let user = conn.user_id()?;
         let tag = normalize_tag(tag).map_err(|e| StorageError::Domain(e.into()))?;
         // Not INSERT IGNORE: that would also swallow an unknown task.
         match conn.execute(
-            "INSERT INTO task_tags (task_id, tag) VALUES (?1, ?2)",
-            params![task.0, tag],
+            "INSERT INTO task_tags (task_id, tag, user_id) VALUES (?1, ?2, ?3)",
+            params![task.0, tag, user],
         ) {
             Ok(_) => Ok(true),
             Err(e) if is_duplicate(&e) => Ok(false),
@@ -57,28 +60,31 @@ impl TaskRepo {
 
     /// Removes a tag from a task, ignoring case. Returns whether it existed.
     pub fn remove_tag(conn: &Connection, task: TaskId, tag: &str) -> Result<bool, StorageError> {
+        let user = conn.user_id()?;
         // The column's collation ignores case, so this matches any capitalisation.
         let removed = conn.execute(
-            "DELETE FROM task_tags WHERE task_id = ?1 AND tag = ?2",
-            params![task.0, tag.trim()],
+            "DELETE FROM task_tags WHERE task_id = ?1 AND tag = ?2 AND user_id = ?3",
+            params![task.0, tag.trim(), user],
         )?;
         Ok(removed > 0)
     }
 
     fn tags_for_task(conn: &Connection, task: TaskId) -> Result<Vec<String>, StorageError> {
+        let user = conn.user_id()?;
         let rows = conn.query(
-            "SELECT tag FROM task_tags WHERE task_id = ?1 ORDER BY tag",
-            params![task.0],
+            "SELECT tag FROM task_tags WHERE task_id = ?1 AND user_id = ?2 ORDER BY tag",
+            params![task.0, user],
             |row| row.get::<String>(0),
         )?;
         Ok(rows)
     }
 
     pub fn update(conn: &Connection, task: &Task) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
             "UPDATE tasks SET parent_id = ?2, title = ?3, status = ?4, priority = ?5,
                 due_at = ?6, branch = ?7, updated_at = ?8
-             WHERE id = ?1",
+             WHERE id = ?1 AND user_id = ?9",
             params![
                 task.id.0,
                 task.parent_id.map(|id| id.0),
@@ -88,17 +94,19 @@ impl TaskRepo {
                 task.due_at,
                 task.branch,
                 task.updated_at,
+                user,
             ],
         )?;
         Ok(())
     }
 
     pub fn get(conn: &Connection, id: TaskId) -> Result<Option<Task>, StorageError> {
+        let user = conn.user_id()?;
         let task = conn
             .query_opt(
                 "SELECT id, project_id, parent_id, title, status, priority, due_at, branch, created_at, updated_at
-                 FROM tasks WHERE id = ?1",
-                params![id.0],
+                 FROM tasks WHERE id = ?1 AND user_id = ?2",
+                params![id.0, user],
                 Self::from_row,
             )?;
         match task {
@@ -114,8 +122,9 @@ impl TaskRepo {
         conn: &Connection,
         project_id: ProjectId,
     ) -> Result<Vec<Task>, StorageError> {
+        let user = conn.user_id()?;
         let rows = conn.query("SELECT id, project_id, parent_id, title, status, priority, due_at, branch, created_at, updated_at
-             FROM tasks WHERE project_id = ?1 ORDER BY created_at", params![project_id.0], Self::from_row)?;
+             FROM tasks WHERE project_id = ?1 AND user_id = ?2 ORDER BY created_at", params![project_id.0, user], Self::from_row)?;
         let mut tasks = rows;
 
         // One query for every tag in the project rather than one per task.
@@ -124,9 +133,9 @@ impl TaskRepo {
         let pairs = conn.query(
             "SELECT g.task_id, g.tag FROM task_tags g
              JOIN tasks t ON t.id = g.task_id
-             WHERE t.project_id = ?1
+             WHERE t.project_id = ?1 AND g.user_id = ?2
              ORDER BY g.tag",
-            params![project_id.0],
+            params![project_id.0, user],
             |row| Ok((row.get::<i64>(0)?, row.get::<String>(1)?)),
         )?;
         for pair in pairs {
@@ -140,7 +149,8 @@ impl TaskRepo {
     }
 
     pub fn delete(conn: &Connection, id: TaskId) -> Result<(), StorageError> {
-        crate::mysql_db::delete_task_tree(conn, id.0)
+        let user = conn.user_id()?;
+        crate::mysql_db::delete_task_tree(conn, id.0, user)
     }
 
     fn from_row(row: &Row) -> Result<Task, StorageError> {

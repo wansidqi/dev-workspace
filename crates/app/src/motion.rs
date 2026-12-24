@@ -57,6 +57,7 @@ pub fn ease_in(t: f32) -> f32 {
 }
 
 /// Ease-in-out (cubic): for a change between two resting states.
+#[allow(dead_code)]
 pub fn ease_in_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     if t < 0.5 {

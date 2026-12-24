@@ -19,16 +19,17 @@ impl CommitLinkRepo {
     /// depth of the subtask tree), and `AlreadyLinked` if this exact
     /// `(task, repo, hash)` link exists.
     pub fn insert(conn: &Connection, link: &CommitLink) -> Result<(), StorageError> {
-        let task_project =
-            project_of(conn, "tasks", link.task_id.0)?.ok_or(CommitLinkError::TaskNotFound)?;
-        let repo_project =
-            project_of(conn, "repos", link.repo_id.0)?.ok_or(CommitLinkError::RepoNotFound)?;
+        let user = conn.user_id()?;
+        let task_project = project_of(conn, "tasks", link.task_id.0, user)?
+            .ok_or(CommitLinkError::TaskNotFound)?;
+        let repo_project = project_of(conn, "repos", link.repo_id.0, user)?
+            .ok_or(CommitLinkError::RepoNotFound)?;
         check_same_project(task_project, repo_project)?;
 
         let result = conn.execute(
             "INSERT INTO commit_links
-                 (id, task_id, repo_id, hash, patch_id, status, note, created_at, project_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 (id, task_id, repo_id, hash, patch_id, status, note, created_at, project_id, user_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 link.id.0,
                 link.task_id.0,
@@ -39,6 +40,7 @@ impl CommitLinkRepo {
                 link.note,
                 link.created_at,
                 task_project.0,
+                user,
             ],
         );
         match result {
@@ -69,21 +71,23 @@ impl CommitLinkRepo {
     }
 
     pub fn get(conn: &Connection, id: CommitLinkId) -> Result<Option<CommitLink>, StorageError> {
+        let user = conn.user_id()?;
         conn.query_opt(
-            &format!("SELECT {COLUMNS} FROM commit_links WHERE id = ?1"),
-            params![id.0],
+            &format!("SELECT {COLUMNS} FROM commit_links WHERE id = ?1 AND user_id = ?2"),
+            params![id.0, user],
             from_row,
         )
     }
 
     /// A task's linked commits, oldest link first (the cherry-pick order).
     pub fn list_for_task(conn: &Connection, task: TaskId) -> Result<Vec<CommitLink>, StorageError> {
+        let user = conn.user_id()?;
         query_all(
             conn,
             &format!(
-                "SELECT {COLUMNS} FROM commit_links WHERE task_id = ?1 ORDER BY created_at, id"
+                "SELECT {COLUMNS} FROM commit_links WHERE task_id = ?1 AND user_id = ?2 ORDER BY created_at, id"
             ),
-            params![task.0],
+            params![task.0, user],
         )
     }
 
@@ -93,12 +97,13 @@ impl CommitLinkRepo {
         repo: RepoId,
         hash: &str,
     ) -> Result<Vec<CommitLink>, StorageError> {
+        let user = conn.user_id()?;
         query_all(
             conn,
             &format!(
-                "SELECT {COLUMNS} FROM commit_links WHERE repo_id = ?1 AND hash = ?2 ORDER BY id"
+                "SELECT {COLUMNS} FROM commit_links WHERE repo_id = ?1 AND hash = ?2 AND user_id = ?3 ORDER BY id"
             ),
-            params![repo.0, hash],
+            params![repo.0, hash, user],
         )
     }
 
@@ -108,12 +113,13 @@ impl CommitLinkRepo {
         conn: &Connection,
         project: ProjectId,
     ) -> Result<Vec<CommitLink>, StorageError> {
+        let user = conn.user_id()?;
         query_all(
             conn,
             "SELECT l.id, l.task_id, l.repo_id, l.hash, l.patch_id, l.status, l.note, l.created_at
              FROM commit_links l JOIN tasks t ON t.id = l.task_id
-             WHERE t.project_id = ?1 ORDER BY l.created_at, l.id",
-            params![project.0],
+             WHERE t.project_id = ?1 AND l.user_id = ?2 ORDER BY l.created_at, l.id",
+            params![project.0, user],
         )
     }
 
@@ -125,9 +131,10 @@ impl CommitLinkRepo {
         status: CommitLinkStatus,
         note: Option<&str>,
     ) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
-            "UPDATE commit_links SET status = ?2, note = ?3 WHERE id = ?1",
-            params![id.0, status.as_str(), note],
+            "UPDATE commit_links SET status = ?2, note = ?3 WHERE id = ?1 AND user_id = ?4",
+            params![id.0, status.as_str(), note, user],
         )?;
         Ok(())
     }
@@ -142,9 +149,10 @@ impl CommitLinkRepo {
         new_hash: &str,
         patch_id: &str,
     ) -> Result<bool, StorageError> {
+        let user = conn.user_id()?;
         let result = conn.execute(
-            "UPDATE commit_links SET hash = ?2, patch_id = ?3 WHERE id = ?1",
-            params![id.0, new_hash, patch_id],
+            "UPDATE commit_links SET hash = ?2, patch_id = ?3 WHERE id = ?1 AND user_id = ?4",
+            params![id.0, new_hash, patch_id, user],
         );
         match result {
             Ok(_) => Ok(true),
@@ -159,7 +167,11 @@ impl CommitLinkRepo {
     }
 
     pub fn delete(conn: &Connection, id: CommitLinkId) -> Result<(), StorageError> {
-        conn.execute("DELETE FROM commit_links WHERE id = ?1", params![id.0])?;
+        let user = conn.user_id()?;
+        conn.execute(
+            "DELETE FROM commit_links WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
+        )?;
         Ok(())
     }
 
@@ -167,20 +179,26 @@ impl CommitLinkRepo {
     /// links, so the UI must call this first and warn rather than letting
     /// them vanish silently (CLAUDE.md storage rules).
     pub fn count_for_repo(conn: &Connection, repo: RepoId) -> Result<usize, StorageError> {
+        let user = conn.user_id()?;
         let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM commit_links WHERE repo_id = ?1",
-            params![repo.0],
+            "SELECT COUNT(*) FROM commit_links WHERE repo_id = ?1 AND user_id = ?2",
+            params![repo.0, user],
             |row| row.get(0),
         )?;
         Ok(n as usize)
     }
 }
 
-fn project_of(conn: &Connection, table: &str, id: i64) -> Result<Option<ProjectId>, StorageError> {
+fn project_of(
+    conn: &Connection,
+    table: &str,
+    id: i64,
+    user: i64,
+) -> Result<Option<ProjectId>, StorageError> {
     // `table` is only ever one of two string literals from this module.
     conn.query_opt(
-        &format!("SELECT project_id FROM {table} WHERE id = ?1"),
-        params![id],
+        &format!("SELECT project_id FROM {table} WHERE id = ?1 AND user_id = ?2"),
+        params![id, user],
         |row| row.get::<i64>(0),
     )
     .map(|p| p.map(ProjectId))

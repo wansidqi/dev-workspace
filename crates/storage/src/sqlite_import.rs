@@ -68,9 +68,12 @@ fn copy(
         .map(|(i, _)| format!("?{}", i + 1))
         .collect::<Vec<_>>()
         .join(", ");
-    let insert = format!("INSERT INTO {target} ({columns}) VALUES ({marks})");
+    let user = new.user_id()?;
+    let marks = format!("{marks}, ?{}", columns.split(',').count() + 1);
+    let insert = format!("INSERT INTO {target} ({columns}, user_id) VALUES ({marks})");
     for row in rows(old, select)? {
-        let values: Vec<mysql::Value> = row.into_iter().map(value).collect();
+        let mut values: Vec<mysql::Value> = row.into_iter().map(value).collect();
+        values.push(user.into());
         new.execute(&insert, values)?;
         report.rows += 1;
     }
@@ -121,7 +124,12 @@ pub fn import_sqlite(
     objects: &dyn ObjectStore,
     paths: &WorkspacePaths,
 ) -> Result<SqliteImportReport, StorageError> {
-    let existing: i64 = conn.query_row("SELECT COUNT(*) FROM projects", params![], |r| r.get(0))?;
+    let user = conn.user_id()?;
+    let existing: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM projects WHERE user_id = ?1",
+        params![user],
+        |r| r.get(0),
+    )?;
     if existing != 0 {
         return Err(failure(
             "the MySQL database already has projects; import only into an empty one",
@@ -151,6 +159,7 @@ fn copy_all(
     objects: &dyn ObjectStore,
     paths: &WorkspacePaths,
 ) -> Result<SqliteImportReport, StorageError> {
+    let user = new.user_id()?;
     let mut report = SqliteImportReport::default();
     let r = &mut report;
 
@@ -178,8 +187,8 @@ fn copy_all(
     }
     for row in rows(old, "SELECT project_id, path FROM project_folders")? {
         new.execute(
-            "INSERT INTO project_folders (project_id, machine_id, path) VALUES (?1, ?2, ?3)",
-            params![integer(&row[0]), new.machine_id(), text(&row[1])],
+            "INSERT INTO project_folders (project_id, machine_id, path, user_id) VALUES (?1, ?2, ?3, ?4)",
+            params![integer(&row[0]), new.machine_id(), text(&row[1]), user],
         )?;
     }
     // Parents before children.
@@ -217,9 +226,10 @@ fn copy_all(
         let mut values: Vec<mysql::Value> = row.into_iter().map(value).collect();
         values[5] = key.into();
         values.push(size.into());
+        values.push(user.into());
         new.execute(
-            "INSERT INTO notes (id, project_id, task_id, kind, title, object_key, updated_at, size_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO notes (id, project_id, task_id, kind, title, object_key, updated_at, size_bytes, user_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             values,
         )?;
         r.rows += 1;
@@ -244,8 +254,8 @@ fn copy_all(
         let key = object_key(project, "attachments", &name);
         let size = upload(objects, &key, &path)?;
         new.execute(
-            "INSERT INTO attachments (id, project_id, task_id, name, object_key, size_bytes, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO attachments (id, project_id, task_id, name, object_key, size_bytes, created_at, user_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 integer(&row[0]),
                 project.0,
@@ -257,6 +267,7 @@ fn copy_all(
                 key,
                 size,
                 integer(&row[6]),
+                user,
             ],
         )?;
         r.rows += 1;
@@ -287,7 +298,8 @@ fn copy_all(
         "SELECT id, project_id, name, command, cwd FROM run_commands",
         r,
     )?;
-    let settings = "id, name, role, title, authors, min_rows, est_base, est_line_factor, \
+    // The target row's id is generated: each account has its own settings row.
+    let settings = "name, role, title, authors, min_rows, est_base, est_line_factor, \
                     est_per_extra_commit, est_per_extra_day, est_max_per_day";
     copy(
         old,

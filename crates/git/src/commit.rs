@@ -417,8 +417,9 @@ mod tests {
     fn write_hook(f: &Fixture, name: &str, body: &str) {
         let dir = f.path().join(".git").join("hooks");
         std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
         std::fs::write(
-            dir.join(name),
+            &path,
             format!(
                 "#!/bin/sh
 {body}
@@ -426,6 +427,14 @@ mod tests {
             ),
         )
         .unwrap();
+        // Git only runs hooks that are executable on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
     }
 
     #[test]

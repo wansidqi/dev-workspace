@@ -101,12 +101,13 @@ impl NoteRepo {
         if words.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let user = conn.user_id()?;
         let rows = conn.query(
             "SELECT n.id, n.project_id, p.name, n.task_id, n.title, n.object_key
              FROM notes n JOIN projects p ON p.id = n.project_id
-             WHERE p.archived = 0
-             ORDER BY n.updated_at DESC, n.id DESC LIMIT ?1",
-            params![MAX_NOTES_SCANNED as u64],
+             WHERE p.archived = 0 AND p.user_id = ?1
+             ORDER BY n.updated_at DESC, n.id DESC LIMIT ?2",
+            params![user, MAX_NOTES_SCANNED as u64],
             |row| {
                 Ok((
                     NoteHit {

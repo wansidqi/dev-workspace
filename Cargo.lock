@@ -213,6 +213,7 @@ dependencies = [
  "devspace-core",
  "devspace-git",
  "devspace-github",
+ "devspace-google",
  "devspace-runner",
  "devspace-storage",
  "devspace-terminal",
@@ -1400,6 +1401,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "devspace-google"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "thiserror 1.0.69",
+ "ureq",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "devspace-runner"
 version = "0.1.0"
 
@@ -1417,7 +1429,6 @@ dependencies = [
  "rusqlite",
  "rusty-s3",
  "thiserror 1.0.69",
- "tracing",
  "ureq",
  "url",
  "zeroize",

@@ -11,6 +11,9 @@ use crate::text_input::TextInput;
 use crate::theme::{GlassTheme, ThemeMode, TypeScale};
 use crate::ui::{button, page_header, section_label, segment, segmented, switch, ButtonKind, Icon};
 
+/// Asks the root to leave the signed-in Google account.
+pub type SignOutHandler = Box<dyn Fn(&mut Window, &mut gpui::App)>;
+
 pub struct WorkspaceTools {
     state: Entity<AppState>,
     settings: Entity<SettingsStore>,
@@ -20,6 +23,8 @@ pub struct WorkspaceTools {
     github: Entity<crate::github_panel::GithubPanel>,
     /// Result of the last action: (message, is_error).
     notice: Option<(String, bool)>,
+    /// Asks the root to leave the signed-in Google account.
+    pub on_sign_out: Option<SignOutHandler>,
 }
 
 impl WorkspaceTools {
@@ -58,6 +63,7 @@ impl WorkspaceTools {
             scrollback_input,
             github,
             notice: None,
+            on_sign_out: None,
         }
     }
 
@@ -263,6 +269,35 @@ impl Render for WorkspaceTools {
             .root()
             .display()
             .to_string();
+        let user = self.state.read(cx).current_user.clone();
+
+        let account = setting_group(
+            &theme,
+            "Account",
+            vec![match user {
+                Some(user) => setting_row(
+                    &theme,
+                    &user.name,
+                    format!(
+                        "{} — signed in with Google. Projects, tasks, notes, files, credentials and timesheets belong to this account.",
+                        user.email
+                    ),
+                    button(
+                        &theme,
+                        "account-sign-out",
+                        ButtonKind::Secondary,
+                        None,
+                        "Sign out",
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(sign_out) = &this.on_sign_out {
+                            sign_out(window, cx);
+                        }
+                    })),
+                ),
+                None => setting_row(&theme, "Not signed in", "Sign in with Google.", div()),
+            }],
+        );
 
         let appearance = setting_group(
             &theme,
@@ -386,7 +421,13 @@ impl Render for WorkspaceTools {
                             .px(theme.space_6)
                             .py(theme.space_6)
                             .gap(theme.space_8)
-                            // The three groups cascade in, 45 ms apart.
+                            // The groups cascade in, 45 ms apart.
+                            .child(motion::enter_after(
+                                account,
+                                "settings-group-account",
+                                0,
+                                motion::STANDARD,
+                            ))
                             .child(motion::enter_after(
                                 appearance,
                                 "settings-group-0",

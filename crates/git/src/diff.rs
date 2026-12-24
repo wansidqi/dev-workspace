@@ -398,7 +398,7 @@ pub fn stage_lines(
     }
     ensure_unchanged(repo_path, shown, DiffSide::Unstaged)?;
     if covers_all(shown, selected) {
-        return crate::stage_files(repo_path, &[shown.path.clone()]);
+        return crate::stage_files(repo_path, std::slice::from_ref(&shown.path));
     }
     let repo = Repository::open(repo_path)?;
     apply_selection(&repo, shown, selected, false, ApplyLocation::Index)
@@ -416,7 +416,7 @@ pub fn unstage_lines(
     }
     ensure_unchanged(repo_path, shown, DiffSide::Staged)?;
     if covers_all(shown, selected) {
-        return crate::unstage_files(repo_path, &[shown.path.clone()]);
+        return crate::unstage_files(repo_path, std::slice::from_ref(&shown.path));
     }
     let repo = Repository::open(repo_path)?;
     apply_selection(&repo, shown, selected, true, ApplyLocation::Index)
@@ -438,10 +438,10 @@ pub fn discard_lines(
     let file = diff.path.as_str();
     let repo = Repository::open(repo_path)?;
     let backup = backup_files(&repo, &[file.to_owned()])?;
-    if covers_all(&diff, selected) {
+    if covers_all(diff, selected) {
         restore_from_index(&repo, repo_path, file, diff.old_missing)?;
     } else {
-        apply_selection(&repo, &diff, selected, true, ApplyLocation::WorkDir)?;
+        apply_selection(&repo, diff, selected, true, ApplyLocation::WorkDir)?;
     }
     Ok(backup)
 }

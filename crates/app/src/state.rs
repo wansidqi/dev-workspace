@@ -9,7 +9,7 @@ use devspace_core::{
 };
 use devspace_storage::{
     new_id, object_key, AttachmentRepo, CommitLinkRepo, Connection, NoteRepo, ObjectStore,
-    ProjectFolderRepo, ProjectRepo, RepoRepo, Storage, TaskRepo, WorkspacePaths,
+    ProjectFolderRepo, ProjectRepo, RepoRepo, Storage, TaskRepo, User, UserRepo, WorkspacePaths,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -97,6 +97,9 @@ pub struct AppState {
     /// Kind given to the next note created from the UI; the "new note" rows
     /// show it as a chip that cycles it.
     pub new_note_kind: NoteKind,
+    /// The Google account whose data is loaded; `None` shows the sign-in
+    /// screen and the connection refuses every repository call.
+    pub current_user: Option<User>,
 }
 
 fn now() -> i64 {
@@ -130,6 +133,7 @@ impl AppState {
             credentials: Vec::new(),
             vault: None,
             new_note_kind: NoteKind::Note,
+            current_user: None,
         };
         state.reload_projects();
         if let Some(first) = state.projects.first() {
@@ -141,6 +145,73 @@ impl AppState {
     /// On-disk layout (settings and the download cache).
     pub fn workspace_paths(&self) -> &WorkspacePaths {
         &self.paths
+    }
+
+    /// The signed-in account's database id, for background connections.
+    pub fn user_id(&self) -> Option<i64> {
+        self.current_user.as_ref().map(|u| u.id)
+    }
+
+    /// Signs back in as the account remembered on this computer, if it still
+    /// exists. Returns the account when the session was restored.
+    pub fn restore_session(&mut self, google_sub: &str) -> Option<User> {
+        let user = UserRepo::find_by_google_sub(&self.conn, google_sub)
+            .ok()
+            .flatten()?;
+        self.switch_user(Some(user.clone()));
+        Some(user)
+    }
+
+    /// Creates or updates the Google account and switches the workspace to
+    /// its data. Only call after Google has verified the identity.
+    pub fn sign_in_google(
+        &mut self,
+        google_sub: &str,
+        email: &str,
+        name: &str,
+        now: i64,
+    ) -> Result<User, String> {
+        self.conn.set_user(None);
+        let user = UserRepo::find_or_create(&self.conn, google_sub, email, name, now)
+            .map_err(|e| e.to_string())?;
+        self.switch_user(Some(user.clone()));
+        Ok(user)
+    }
+
+    /// Leaves the workspace and hides every in-memory row and secret.
+    pub fn sign_out(&mut self) {
+        self.switch_user(None);
+    }
+
+    /// Points the connection at `user` (or no one) and drops everything that
+    /// belonged to the previous account from memory: open note bodies, the
+    /// unlocked vault, issue edit queue and selections.
+    fn switch_user(&mut self, user: Option<User>) {
+        self.conn.set_user(user.as_ref().map(|u| u.id));
+        self.current_user = user;
+        self.vault = None;
+        self.note_cache.borrow_mut().clear();
+        self.projects.clear();
+        self.selected_project = None;
+        self.tasks.clear();
+        self.notes.clear();
+        self.repos.clear();
+        self.project_folder_path = None;
+        self.recent_commits.clear();
+        self.unreadable_repos.clear();
+        self.commit_links.clear();
+        self.issue_links.clear();
+        self.dirty.clear();
+        self.attachments.clear();
+        self.run_commands.clear();
+        self.credentials.clear();
+        self.new_note_kind = NoteKind::Note;
+        if self.current_user.is_some() {
+            self.reload_projects();
+            if let Some(first) = self.projects.first() {
+                self.select_project(first.id);
+            }
+        }
     }
 
     pub fn reload_projects(&mut self) {
@@ -941,6 +1012,42 @@ mod tests {
         let id = job.attachment.id;
         state.finish_attachment(job).unwrap();
         id
+    }
+
+    #[test]
+    fn each_google_account_gets_its_own_workspace() {
+        let scratch = Scratch::new();
+        let conn = scratch_connection();
+        let paths = WorkspacePaths::new(scratch.path().join("data"));
+        let objects = std::sync::Arc::new(devspace_storage::MemoryObjectStore::default());
+        let mut state = AppState::new(conn, paths, objects);
+        let ann = state
+            .sign_in_google("google-ann", "ann@example.com", "Ann", 1)
+            .unwrap();
+        state.create_project("Ann's project");
+        state.create_task("Ann's task");
+        let ann_project = state.selected_project.unwrap();
+
+        state.sign_out();
+        assert!(state.current_user.is_none());
+        assert!(state.projects.is_empty());
+        assert!(state.tasks.is_empty());
+        let bob = state
+            .sign_in_google("google-bob", "bob@example.com", "Bob", 2)
+            .unwrap();
+        assert_ne!(ann.id, bob.id);
+        assert!(state.projects.is_empty(), "Bob starts empty");
+        state.create_project("Bob's project");
+        let bob_project = state.selected_project.unwrap();
+        assert_ne!(ann_project, bob_project);
+
+        state.sign_out();
+        let restored = state.restore_session("google-ann").unwrap();
+        assert_eq!(restored.id, ann.id);
+        assert_eq!(state.selected_project, Some(ann_project));
+        assert_eq!(state.projects.len(), 1);
+        assert_eq!(state.projects[0].name, "Ann's project");
+        assert_eq!(state.tasks[0].title, "Ann's task");
     }
 
     #[test]

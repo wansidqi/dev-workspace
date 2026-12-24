@@ -9,9 +9,10 @@ pub struct ProjectRepo;
 
 impl ProjectRepo {
     pub fn insert(conn: &Connection, project: &Project) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
-            "INSERT INTO projects (id, name, description, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO projects (id, name, description, archived, created_at, updated_at, user_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 project.id.0,
                 project.name,
@@ -19,50 +20,56 @@ impl ProjectRepo {
                 project.archived,
                 project.created_at,
                 project.updated_at,
+                user,
             ],
         )?;
         Ok(())
     }
 
     pub fn update(conn: &Connection, project: &Project) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
             "UPDATE projects SET name = ?2, description = ?3, archived = ?4, updated_at = ?5
-             WHERE id = ?1",
+             WHERE id = ?1 AND user_id = ?6",
             params![
                 project.id.0,
                 project.name,
                 project.description,
                 project.archived,
                 project.updated_at,
+                user,
             ],
         )?;
         Ok(())
     }
 
     pub fn get(conn: &Connection, id: ProjectId) -> Result<Option<Project>, StorageError> {
+        let user = conn.user_id()?;
         conn.query_opt(
             "SELECT id, name, description, archived, created_at, updated_at
-             FROM projects WHERE id = ?1",
-            params![id.0],
+             FROM projects WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
             Self::from_row,
         )
     }
 
     pub fn list(conn: &Connection, include_archived: bool) -> Result<Vec<Project>, StorageError> {
+        let user = conn.user_id()?;
         let sql = if include_archived {
             "SELECT id, name, description, archived, created_at, updated_at FROM projects
-             ORDER BY name"
+             WHERE user_id = ?1 ORDER BY name"
         } else {
             "SELECT id, name, description, archived, created_at, updated_at FROM projects
-             WHERE archived = 0 ORDER BY name"
+             WHERE user_id = ?1 AND archived = 0 ORDER BY name"
         };
 
-        let rows = conn.query(sql, [], Self::from_row)?;
+        let rows = conn.query(sql, params![user], Self::from_row)?;
         Ok(rows)
     }
 
     pub fn delete(conn: &Connection, id: ProjectId) -> Result<(), StorageError> {
-        crate::mysql_db::delete_project_tree(conn, id.0)
+        let user = conn.user_id()?;
+        crate::mysql_db::delete_project_tree(conn, id.0, user)
     }
 
     fn from_row(row: &Row) -> Result<Project, StorageError> {

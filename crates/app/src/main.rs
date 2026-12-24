@@ -39,6 +39,7 @@ mod refs;
 mod run_panel;
 mod settings;
 mod shell;
+mod sign_in;
 mod slash;
 mod state;
 mod task_detail;
@@ -71,6 +72,7 @@ use note_editor::NoteEditor;
 use project_files::ProjectFiles;
 use run_panel::RunPanel;
 use settings::SettingsStore;
+use sign_in::SignInView;
 use state::AppState;
 use task_detail::TaskDetail;
 use terminal_panel::TerminalPanel;
@@ -205,6 +207,8 @@ struct Root {
     workspace_tools: Entity<WorkspaceTools>,
     /// Project-level attachments section on the project page.
     project_files: Entity<ProjectFiles>,
+    /// The Google sign-in gate shown while no account is signed in.
+    sign_in: Entity<SignInView>,
 }
 
 fn status_label(status: TaskStatus) -> &'static str {
@@ -349,6 +353,87 @@ fn icon_button_tinted(
 }
 
 impl Root {
+    /// Drops every open view and stops every process that belonged to the
+    /// previous account. Used when signing out or switching accounts.
+    fn reset_workspace_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_project = None;
+        self.editing_task = None;
+        self.editing_note = None;
+        for input in [
+            &self.new_project_input,
+            &self.new_task_input,
+            &self.new_note_input,
+            &self.new_repo_input,
+            &self.preview_find,
+        ] {
+            input.update(cx, |input, cx| input.reset(window, cx));
+        }
+        self.open_note = None;
+        self.close_note_on_save = false;
+        self.note_preview = None;
+        self.note_copied = None;
+        self.note_scroll_seen = None;
+        self.open_history = None;
+        self.open_changes = None;
+        self.open_task = None;
+        self.confirm_unlink_repo = None;
+        self.tag_filter = None;
+        self.project_tab = None;
+        self.palette = None;
+        self.palette_prev_focus = None;
+        self.run_open = false;
+        self.timesheet_open = false;
+        self.credentials_open = false;
+        self.docs_open = false;
+        self.settings_open = false;
+        self.terminal_open = false;
+        self.hovered = None;
+        self.toast_seen = None;
+        self.toast_leaving = false;
+        self.alert_folds.borrow_mut().clear();
+        self.terminal_panel
+            .update(cx, |panel, cx| panel.close_all(cx));
+        self.run_panel.update(cx, |panel, cx| panel.close_all(cx));
+        self.issue_sync.update(cx, |sync, cx| sync.reset(cx));
+        self.credentials_panel
+            .update(cx, |panel, cx| panel.reset_for_account(window, cx));
+        // Sign out starts inside the WorkspaceTools update (the Account
+        // button). Updating it again here while it is still borrowed panics,
+        // so clear its notice on the next turn.
+        let workspace_tools = self.workspace_tools.clone();
+        window.defer(cx, move |_, cx| {
+            workspace_tools.update(cx, |tools, cx| tools.clear_notice(cx));
+        });
+    }
+
+    /// Called after Google sign-in has switched `AppState` to the account.
+    pub(crate) fn on_signed_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_workspace_views(window, cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Leaves the current Google account, forgets it on this computer and
+    /// shows the sign-in screen again.
+    pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.update(cx, |store, cx| {
+            store.update(cx, |s| {
+                s.google_sub = None;
+                s.last_project = None;
+                s.last_task = None;
+            });
+            store.save_now();
+        });
+        self.state.update(cx, |state, cx| {
+            state.sign_out();
+            cx.notify();
+        });
+        self.sign_in.update(cx, |view, cx| view.reset(cx));
+        self.reset_workspace_views(window, cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     fn start_editing_project(&mut self, id: ProjectId, name: SharedString, cx: &mut Context<Self>) {
         let theme = self.theme;
         let state = self.state.clone();
@@ -890,8 +975,30 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.theme = crate::theme::current(cx);
-        self.sync_settings(cx);
         let theme = self.theme;
+        if self.state.read(cx).current_user.is_none() {
+            let titlebar = self.titlebar(cx);
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(theme.window_tint)
+                .font_family(theme::UI_FONT)
+                .text_size(px(theme::FS_BODY))
+                .line_height(gpui::relative(theme::LINE_HEIGHT))
+                .text_color(theme.text_primary)
+                .track_focus(&self.focus_handle)
+                .child(titlebar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .child(self.sign_in.clone()),
+                );
+        }
+        self.sync_settings(cx);
         let titlebar = self.titlebar(cx);
         let sidebar = self.sidebar(cx);
 
@@ -1129,16 +1236,22 @@ fn main() -> Result<()> {
 
         let (width, height) = qa::window_size().unwrap_or((1000.0, 640.0));
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        let google_credentials = storage.google.clone();
         let state = cx.new(|_| {
             let mut state = AppState::new(conn, paths.clone(), storage.objects.clone());
             state.storage = Some(storage);
             state
         });
 
-        // Restore last project / task / terminal visibility. Stale ids fall
-        // back to the defaults silently (see settings::restore_selection).
         let settings = cx.new(|_| SettingsStore::load(settings::settings_path(paths.root())));
         let saved = settings.read(cx).get().clone();
+        // The account remembered on this computer signs back in without
+        // asking Google again; stale ids fall back to the sign-in screen.
+        state.update(cx, |state, _| {
+            if let Some(sub) = saved.google_sub.as_deref() {
+                state.restore_session(sub);
+            }
+        });
         // Follow the OS (or the saved choice) from the first frame.
         let theme = GlassTheme::resolve(
             saved.theme_mode,
@@ -1148,7 +1261,12 @@ fn main() -> Result<()> {
         cx.set_global(ActiveTheme(theme));
         cx.set_reduce_motion(saved.reduce_motion);
         let background = background_for(saved.reduce_transparency);
-        let restored_task = state.update(cx, |state, _| settings::restore_selection(state, &saved));
+        // Restore last project / task only within the signed-in account.
+        let restored_task = if state.read(cx).current_user.is_some() {
+            state.update(cx, |state, _| settings::restore_selection(state, &saved))
+        } else {
+            None
+        };
 
         cx.open_window(
             WindowOptions {
@@ -1232,15 +1350,31 @@ fn main() -> Result<()> {
 
                 cx.new(|cx| {
                     cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                    let signed_in = state.read(cx).current_user.is_some();
+                    let root: Entity<Root> = cx.entity();
+                    let root_for_sign_in = root.clone();
+                    let sign_in = cx.new(|cx| {
+                        let mut view = SignInView::new(
+                            cx,
+                            state.clone(),
+                            settings.clone(),
+                            theme,
+                            google_credentials.clone(),
+                        );
+                        view.on_signed_in = Some(Box::new(move |window, cx| {
+                            root_for_sign_in.update(cx, |root, cx| root.on_signed_in(window, cx));
+                        }));
+                        view
+                    });
                     let terminal_panel =
                         cx.new(|cx| TerminalPanel::new(cx, state.clone(), settings.clone(), theme));
                     // Re-render the sidebar's per-project terminal badges.
                     cx.observe(&terminal_panel, |_, _, cx| cx.notify()).detach();
-                    let root: Entity<Root> = cx.entity();
+                    let root_for_run = root.clone();
                     let run_panel = cx.new(|cx| {
                         let mut panel = RunPanel::new(cx, state.clone(), theme);
                         panel.on_close = Some(Box::new(move |_window, cx| {
-                            root.update(cx, |root, cx| {
+                            root_for_run.update(cx, |root, cx| {
                                 root.run_open = false;
                                 cx.notify();
                             });
@@ -1304,6 +1438,12 @@ fn main() -> Result<()> {
                     window.focus(&focus_handle, cx);
                     let workspace_tools = cx
                         .new(|cx| WorkspaceTools::new(cx, state.clone(), settings.clone(), theme));
+                    let root_for_sign_out = root.clone();
+                    workspace_tools.update(cx, |tools, _| {
+                        tools.on_sign_out = Some(Box::new(move |window, cx| {
+                            root_for_sign_out.update(cx, |root, cx| root.sign_out(window, cx));
+                        }));
+                    });
                     let project_files = cx.new(|_| ProjectFiles::new(state.clone(), theme));
                     let issue_sync =
                         cx.new(|cx| IssueSync::new(cx, state.clone(), settings.clone()));
@@ -1337,7 +1477,7 @@ fn main() -> Result<()> {
                         note_split_swapped: saved.note_split_swapped,
                         note_preview: None,
                         terminal_panel,
-                        terminal_open: saved.terminal_open,
+                        terminal_open: saved.terminal_open && signed_in,
                         focus_handle,
                         open_history: None,
                         open_changes: None,
@@ -1361,6 +1501,7 @@ fn main() -> Result<()> {
                         toast_seen: None,
                         toast_epoch: 0,
                         toast_leaving: false,
+                        sign_in,
                     };
                     // A visible terminal panel needs its first tab, exactly
                     // as when the user opens it; a hidden one spawns nothing.
@@ -1371,7 +1512,9 @@ fn main() -> Result<()> {
                     if let Some(task) = restored_task {
                         root.open_task_detail(task, cx);
                     }
-                    qa::open_view(&mut root, window, cx);
+                    if signed_in {
+                        qa::open_view(&mut root, window, cx);
+                    }
                     // Restyle at runtime when the theme or transparency setting
                     // changes, or the OS switches between light and dark.
                     cx.observe_in(&settings, window, |this, _, window, cx| {

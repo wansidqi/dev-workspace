@@ -261,6 +261,35 @@ impl CredentialsPanel {
         cx.notify();
     }
 
+    /// Clears the whole form after an account switch, including typed secrets
+    /// and a revealed value.
+    pub fn reset_for_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revealed = None;
+        self.confirm_delete = None;
+        self.editing = None;
+        self.unlocking = false;
+        self.kind = CredentialKind::Password;
+        self.edit_kind = CredentialKind::Password;
+        self.notice = None;
+        self.shown_project = None;
+        self.epoch += 1;
+        for input in [
+            &self.label_input,
+            &self.username_input,
+            &self.host_input,
+            &self.value_input,
+            &self.pin_input,
+            &self.repeat_input,
+            &self.rename_input,
+            &self.edit_username,
+            &self.edit_host,
+            &self.edit_value,
+        ] {
+            input.update(cx, |input, cx| input.reset(window, cx));
+        }
+        cx.notify();
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let label = self.label_input.read(cx).content.to_string();
         let username = self.username_input.read(cx).content.to_string();

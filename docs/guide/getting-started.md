@@ -2,7 +2,15 @@
 
 Devspace is a workspace for developers. It keeps your projects, tasks, notes, files, credentials and git history in one place, and starts your own IDE and terminal. It does not replace your IDE: it is the layer around it.
 
-Your data is kept on servers you run: a MySQL database and S3-compatible object storage, which can both be on this computer. There is no Devspace account. The app needs those two servers to start. See [Settings and data](topic:settings).
+Your data is kept on servers you run: a MySQL database and S3-compatible object storage, which can both be on this computer. The app needs those two servers to start. See [Settings and data](topic:settings).
+
+## Signing in
+
+Devspace signs in with Google. On first launch it shows a sign-in screen: click **Sign in with Google**, finish in your browser, and the app returns on its own. The account is remembered on this computer until you sign out from [Settings](topic:settings).
+
+Each Google account has its own projects, tasks, notes, files, credentials, timesheet and vault PIN. Signing out hides everything from the previous account, and signing in with another Google account starts with that account's data only.
+
+Google sign-in needs an OAuth **Desktop app** client from Google Cloud Console (APIs & Services → Credentials). Enter its client id and secret on the sign-in screen, or provide them in the data folder as `google_client_id` and `google_client_secret` in `storage.txt` or `.env`; credentials entered on the screen are kept in your system keychain. See [Settings and data](topic:settings).
 
 ## The window
 
@@ -13,11 +21,12 @@ Your data is kept on servers you run: a MySQL database and S3-compatible object 
 
 ## First steps
 
-1. **Create a project.** Press the plus beside **Projects** (or `Ctrl+Shift+N`), type a name and press Enter.
-2. **Link a git repository.** On the project page, link one or more repositories in the side rail. See [Projects](topic:projects).
-3. **Add tasks.** Use **New task** on the project page. Tasks can have subtasks at any depth. See [Tasks and subtasks](topic:tasks).
-4. **Write notes.** Add a note to the project, or write a task's description. Notes are Markdown. See [Notes](topic:notes).
-5. **Open your editor.** **Open in IDE** on the project page starts the IDE you chose in [Settings](topic:settings).
+1. **Sign in with Google.** Use the sign-in screen; the app remembers the account on this computer.
+2. **Create a project.** Press the plus beside **Projects** (or `Ctrl+Shift+N`), type a name and press Enter.
+3. **Link a git repository.** On the project page, link one or more repositories in the side rail. See [Projects](topic:projects).
+4. **Add tasks.** Use **New task** on the project page. Tasks can have subtasks at any depth. See [Tasks and subtasks](topic:tasks).
+5. **Write notes.** Add a note to the project, or write a task's description. Notes are Markdown. See [Notes](topic:notes).
+6. **Open your editor.** **Open in IDE** on the project page starts the IDE you chose in [Settings](topic:settings).
 
 ## This guide
 

@@ -53,14 +53,15 @@ impl CredentialRepo {
         meta: &CredentialMeta,
         value: &str,
     ) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         validate_credential_value(value).map_err(domain)?;
         let sealed = vault
             .seal(&binding(meta.project_id, meta.id), value.as_bytes())
             .map_err(domain)?;
         conn.execute(
             "INSERT INTO credentials
-                 (id, project_id, label, kind, nonce, ciphertext, created_at, username, host)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 (id, project_id, label, kind, nonce, ciphertext, created_at, username, host, user_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 meta.id.0,
                 meta.project_id.0,
@@ -71,6 +72,7 @@ impl CredentialRepo {
                 meta.created_at,
                 meta.username,
                 meta.host,
+                user,
             ],
         )?;
         Ok(())
@@ -81,10 +83,11 @@ impl CredentialRepo {
         conn: &Connection,
         project: ProjectId,
     ) -> Result<Vec<CredentialMeta>, StorageError> {
+        let user = conn.user_id()?;
         let rows = conn.query(
             "SELECT id, project_id, label, kind, created_at, username, host
-             FROM credentials WHERE project_id = ?1 ORDER BY created_at, id",
-            params![project.0],
+             FROM credentials WHERE project_id = ?1 AND user_id = ?2 ORDER BY created_at, id",
+            params![project.0, user],
             |row| {
                 Ok(CredentialMeta {
                     id: CredentialId(row.get(0)?),
@@ -107,9 +110,10 @@ impl CredentialRepo {
         vault: &Vault,
         id: CredentialId,
     ) -> Result<Option<Zeroizing<String>>, StorageError> {
+        let user = conn.user_id()?;
         let row = conn.query_opt(
-            "SELECT project_id, nonce, ciphertext FROM credentials WHERE id = ?1",
-            params![id.0],
+            "SELECT project_id, nonce, ciphertext FROM credentials WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
             |row| {
                 Ok((
                     ProjectId(row.get(0)?),
@@ -140,10 +144,11 @@ impl CredentialRepo {
         id: CredentialId,
         value: &str,
     ) -> Result<bool, StorageError> {
+        let user = conn.user_id()?;
         validate_credential_value(value).map_err(domain)?;
         let project: Option<i64> = conn.query_opt(
-            "SELECT project_id FROM credentials WHERE id = ?1",
-            params![id.0],
+            "SELECT project_id FROM credentials WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
             |row| row.get(0),
         )?;
         let Some(project) = project else {
@@ -153,8 +158,8 @@ impl CredentialRepo {
             .seal(&binding(ProjectId(project), id), value.as_bytes())
             .map_err(domain)?;
         let changed = conn.execute(
-            "UPDATE credentials SET nonce = ?2, ciphertext = ?3 WHERE id = ?1",
-            params![id.0, sealed.nonce, sealed.ciphertext],
+            "UPDATE credentials SET nonce = ?2, ciphertext = ?3 WHERE id = ?1 AND user_id = ?4",
+            params![id.0, sealed.nonce, sealed.ciphertext, user],
         )?;
         Ok(changed > 0)
     }
@@ -171,24 +176,33 @@ impl CredentialRepo {
     ) -> Result<bool, StorageError> {
         let label = normalize_credential_label(label).map_err(domain)?;
         let username = normalize_credential_field(username, "username").map_err(domain)?;
+        let user = conn.user_id()?;
         let host = normalize_credential_field(host, "host").map_err(domain)?;
         let changed = conn.execute(
             "UPDATE credentials SET label = ?2, kind = ?3, username = ?4, host = ?5
-             WHERE id = ?1",
-            params![id.0, label, kind_to_str(kind), username, host],
+             WHERE id = ?1 AND user_id = ?6",
+            params![id.0, label, kind_to_str(kind), username, host, user],
         )?;
         Ok(changed > 0)
     }
 
     pub fn delete(conn: &Connection, id: CredentialId) -> Result<(), StorageError> {
-        conn.execute("DELETE FROM credentials WHERE id = ?1", params![id.0])?;
+        let user = conn.user_id()?;
+        conn.execute(
+            "DELETE FROM credentials WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
+        )?;
         Ok(())
     }
 
-    /// Largest credential id in the database, for the id counter.
+    /// Largest credential id of this user, for the id counter.
     pub fn max_id(conn: &Connection) -> Result<i64, StorageError> {
-        let max: Option<i64> =
-            conn.query_row("SELECT MAX(id) FROM credentials", [], |row| row.get(0))?;
+        let user = conn.user_id()?;
+        let max: Option<i64> = conn.query_row(
+            "SELECT MAX(id) FROM credentials WHERE user_id = ?1",
+            params![user],
+            |row| row.get(0),
+        )?;
         Ok(max.unwrap_or(0))
     }
 }

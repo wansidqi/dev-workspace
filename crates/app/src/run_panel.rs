@@ -165,6 +165,17 @@ impl RunPanel {
         }
     }
 
+    /// Stops every run and clears the panel's per-account state.
+    pub(crate) fn close_all(&mut self, cx: &mut Context<Self>) {
+        self.stop_all();
+        self.runs.clear();
+        self.selected = None;
+        self.form = None;
+        self.confirm_delete = None;
+        self.notice = None;
+        cx.notify();
+    }
+
     /// Drains output, notices exits, kills runs of archived projects, and
     /// repaints only if something changed.
     fn pump(&mut self, cx: &mut Context<Self>) {

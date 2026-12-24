@@ -626,6 +626,7 @@ fn table(
 /// What the find bar and the selection do to the text about to be registered:
 /// the find matches in it, and every background to paint behind it (matches
 /// first, the current one stronger, then the selection on top).
+#[allow(clippy::type_complexity)]
 fn text_marks(
     select: &Selection,
     text: &str,
@@ -791,6 +792,7 @@ fn text(
 /// inline code needs its own (mono) font, which a highlight cannot carry.
 /// `base_weight` and `color` are the surrounding text's, since a run replaces the
 /// element's own font and colour.
+#[allow(clippy::type_complexity)]
 fn inline(
     spans: &[Span],
     theme: &GlassTheme,

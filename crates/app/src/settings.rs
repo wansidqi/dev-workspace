@@ -27,6 +27,8 @@ pub const DEFAULT_IDE_COMMAND: &str = "code";
 /// What the app remembers between runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
+    /// Google subject id of the account signed in on this computer, if any.
+    pub google_sub: Option<String>,
     /// Id of the project that was selected.
     pub last_project: Option<i64>,
     /// Id of the task whose detail page was open.
@@ -75,6 +77,7 @@ pub const DEFAULT_TERMINAL_SCROLLBACK: u32 = 2000;
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            google_sub: None,
             last_project: None,
             last_task: None,
             terminal_open: false,
@@ -111,6 +114,15 @@ impl Settings {
             };
             let value = value.trim();
             match key.trim() {
+                "google_sub"
+                    if !value.is_empty()
+                        && value.len() <= 255
+                        && value
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) =>
+                {
+                    settings.google_sub = Some(value.to_string());
+                }
                 "last_project" => settings.last_project = parse_id(value),
                 "last_task" => settings.last_task = parse_id(value),
                 "terminal_open" => settings.terminal_open = matches!(value, "true" | "1"),
@@ -185,6 +197,9 @@ impl Settings {
     /// forge) another line.
     pub fn serialize(&self) -> String {
         let mut out = String::from("# Devspace settings (key=value, one per line)\n");
+        if let Some(sub) = &self.google_sub {
+            out.push_str(&format!("google_sub={sub}\n"));
+        }
         if let Some(id) = self.last_project {
             out.push_str(&format!("last_project={id}\n"));
         }
@@ -337,6 +352,16 @@ impl SettingsStore {
         }
     }
 
+    /// Writes the current settings immediately and cancels any pending
+    /// debounced write. Used when signing in or out, so the remembered account
+    /// survives closing the app right after.
+    pub fn save_now(&mut self) {
+        self.pending = None;
+        if let Err(e) = save(&self.path, &self.settings) {
+            tracing::warn!("could not save settings: {e}");
+        }
+    }
+
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         let path = self.path.clone();
         self.pending = Some(cx.spawn(async move |this, cx| {
@@ -362,6 +387,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let settings = Settings {
+            google_sub: Some("1234567890".to_string()),
             last_project: Some(7),
             last_task: Some(42),
             terminal_open: true,

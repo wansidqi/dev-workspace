@@ -12,21 +12,23 @@ impl IssueLinkRepo {
     /// database refuses a repo from another project and a second task for
     /// the same issue.
     pub fn set(conn: &Connection, link: &IssueLink) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.transaction(|| {
             conn.execute(
-                "DELETE FROM task_issue_links WHERE task_id = ?1",
-                params![link.task_id.0],
+                "DELETE FROM task_issue_links WHERE task_id = ?1 AND user_id = ?2",
+                params![link.task_id.0, user],
             )?;
             conn.execute(
                 "INSERT INTO task_issue_links
-                 (task_id, project_id, repo_id, number, issue_id, remote_updated)
-             VALUES (?1, (SELECT project_id FROM tasks WHERE id = ?1), ?2, ?3, ?4, ?5)",
+                 (task_id, project_id, repo_id, number, issue_id, remote_updated, user_id)
+             VALUES (?1, (SELECT project_id FROM tasks WHERE id = ?1 AND user_id = ?6), ?2, ?3, ?4, ?5, ?6)",
                 params![
                     link.task_id.0,
                     link.repo_id.0,
                     link.number as i64,
                     link.issue_id as i64,
-                    link.remote_updated
+                    link.remote_updated,
+                    user,
                 ],
             )?;
             Ok(())
@@ -39,26 +41,29 @@ impl IssueLinkRepo {
         task: TaskId,
         remote_updated: &str,
     ) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
-            "UPDATE task_issue_links SET remote_updated = ?2 WHERE task_id = ?1",
-            params![task.0, remote_updated],
+            "UPDATE task_issue_links SET remote_updated = ?2 WHERE task_id = ?1 AND user_id = ?3",
+            params![task.0, remote_updated, user],
         )?;
         Ok(())
     }
 
     pub fn remove(conn: &Connection, task: TaskId) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
-            "DELETE FROM task_issue_links WHERE task_id = ?1",
-            params![task.0],
+            "DELETE FROM task_issue_links WHERE task_id = ?1 AND user_id = ?2",
+            params![task.0, user],
         )?;
         Ok(())
     }
 
     pub fn get(conn: &Connection, task: TaskId) -> Result<Option<IssueLink>, StorageError> {
+        let user = conn.user_id()?;
         conn.query_opt(
             "SELECT task_id, repo_id, number, issue_id, remote_updated
-             FROM task_issue_links WHERE task_id = ?1",
-            params![task.0],
+             FROM task_issue_links WHERE task_id = ?1 AND user_id = ?2",
+            params![task.0, user],
             Self::from_row,
         )
     }
@@ -68,11 +73,12 @@ impl IssueLinkRepo {
         conn: &Connection,
         project: ProjectId,
     ) -> Result<Vec<IssueLink>, StorageError> {
+        let user = conn.user_id()?;
         let rows = conn.query(
             "SELECT l.task_id, l.repo_id, l.number, l.issue_id, l.remote_updated
              FROM task_issue_links l JOIN tasks t ON t.id = l.task_id
-             WHERE t.project_id = ?1 ORDER BY l.repo_id, l.number",
-            params![project.0],
+             WHERE t.project_id = ?1 AND l.user_id = ?2 ORDER BY l.repo_id, l.number",
+            params![project.0, user],
             Self::from_row,
         )?;
         Ok(rows)

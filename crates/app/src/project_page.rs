@@ -259,11 +259,11 @@ impl Root {
         let note_count = notes.len();
         let task_count = tasks.len();
         let tab = match self.project_tab {
-            Some((id, tab)) if id == project.id.0 as i64 => tab,
+            Some((id, tab)) if id == project.id.0 => tab,
             _ if note_count > 0 => ProjectTab::Notes,
             _ => ProjectTab::Tasks,
         };
-        let pid = project.id.0 as i64;
+        let pid = project.id.0;
         let tab_bar = crate::ui::tab_bar(&theme)
             .child(
                 crate::ui::tab(

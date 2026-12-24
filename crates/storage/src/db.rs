@@ -53,6 +53,8 @@ pub struct Connection {
     machine_id: String,
     in_transaction: Cell<bool>,
     last_insert_id: Cell<i64>,
+    /// The signed-in user whose data this connection may read and write.
+    user_id: Cell<Option<i64>>,
     /// A throwaway database to drop with the connection (tests).
     scratch: Option<String>,
 }
@@ -127,12 +129,28 @@ impl Connection {
             machine_id: machine_id.to_owned(),
             in_transaction: Cell::new(false),
             last_insert_id: Cell::new(0),
+            user_id: Cell::new(None),
             scratch: None,
         })
     }
 
     pub(crate) fn machine_id(&self) -> &str {
         &self.machine_id
+    }
+
+    /// Switches which user's data this connection sees. `None` signs out;
+    /// every repository call then fails until a user is set again.
+    pub fn set_user(&self, user: Option<i64>) {
+        self.user_id.set(user);
+    }
+
+    /// The signed-in user, required by every repository call.
+    pub(crate) fn user_id(&self) -> Result<i64, StorageError> {
+        self.user_id.get().ok_or_else(|| {
+            StorageError::Domain(anyhow::anyhow!(
+                "not signed in: sign in with Google to use the workspace"
+            ))
+        })
     }
 
     pub(crate) fn set_scratch(&mut self, database: String) {

@@ -57,29 +57,38 @@ struct SearchResults {
 const NOTE_TEXT_LIMIT: usize = 12;
 
 /// Runs the I/O half of a search. Opens its own connection because the app's
-/// connection belongs to `AppState` on the UI thread.
-fn run_search(storage: Option<Storage>, repos: Vec<Repo>, query: String) -> SearchResults {
+/// connection belongs to `AppState` on the UI thread; it must be scoped to the
+/// signed-in account so one user's search never sees another's rows.
+fn run_search(
+    storage: Option<Storage>,
+    user: Option<i64>,
+    repos: Vec<Repo>,
+    query: String,
+) -> SearchResults {
     let blank = query.trim().is_empty();
     let limit = if blank { 5 } else { CANDIDATES };
-    let (tasks, notes, note_text) = match storage.and_then(|s| s.connect().ok().map(|c| (c, s))) {
-        Some((conn, storage)) => {
-            let notes = NoteRepo::search_titles(&conn, &query, limit).unwrap_or_default();
-            let skip: Vec<NoteId> = notes.iter().map(|n| n.note_id).collect();
-            let note_text = NoteRepo::search_contents(
-                &conn,
-                storage.objects.as_ref(),
-                &query,
-                &skip,
-                NOTE_TEXT_LIMIT,
-            )
-            .unwrap_or_default();
-            (
-                TaskRepo::search_titles(&conn, &query, limit).unwrap_or_default(),
-                notes,
-                note_text,
-            )
-        }
-        None => (Vec::new(), Vec::new(), Vec::new()),
+    let (tasks, notes, note_text) = match (storage, user) {
+        (Some(storage), Some(user)) => match storage.connect_as(user) {
+            Ok(conn) => {
+                let notes = NoteRepo::search_titles(&conn, &query, limit).unwrap_or_default();
+                let skip: Vec<NoteId> = notes.iter().map(|n| n.note_id).collect();
+                let note_text = NoteRepo::search_contents(
+                    &conn,
+                    storage.objects.as_ref(),
+                    &query,
+                    &skip,
+                    NOTE_TEXT_LIMIT,
+                )
+                .unwrap_or_default();
+                (
+                    TaskRepo::search_titles(&conn, &query, limit).unwrap_or_default(),
+                    notes,
+                    note_text,
+                )
+            }
+            Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+        },
+        _ => (Vec::new(), Vec::new(), Vec::new()),
     };
     let commits = if blank || repos.is_empty() {
         Vec::new()
@@ -171,9 +180,9 @@ impl CommandPalette {
         self.epoch += 1;
         let epoch = self.epoch;
         let query = self.typed.clone();
-        let (storage, repos) = {
+        let (storage, user, repos) = {
             let state = self.state.read(cx);
-            (state.storage.clone(), state.repos.clone())
+            (state.storage.clone(), state.user_id(), state.repos.clone())
         };
         let debounce = if query.trim().is_empty() {
             Duration::ZERO
@@ -191,7 +200,7 @@ impl CommandPalette {
             }
             let results = cx
                 .background_executor()
-                .spawn(async move { run_search(storage, repos, query) })
+                .spawn(async move { run_search(storage, user, repos, query) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.epoch != epoch {

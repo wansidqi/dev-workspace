@@ -51,6 +51,15 @@ pub struct Storage {
     pub mysql: MysqlConfig,
     pub objects: Arc<dyn ObjectStore>,
     pub machine_id: String,
+    /// Google OAuth client used to sign in, when it has been configured.
+    pub google: Option<GoogleCredentials>,
+}
+
+/// A Google OAuth desktop-app client: its public id and client secret.
+#[derive(Clone)]
+pub struct GoogleCredentials {
+    pub client_id: String,
+    pub client_secret: Zeroizing<String>,
 }
 
 fn failure(message: impl Into<String>) -> StorageError {
@@ -62,6 +71,34 @@ fn secret(account: &str) -> Result<Zeroizing<String>, StorageError> {
         .and_then(|entry| entry.get_password())
         .map(Zeroizing::new)
         .map_err(|e| failure(format!("no `{account}` secret in the OS keychain: {e}")))
+}
+
+/// Reads an optional keychain entry; a missing or unusable keychain counts as
+/// "not configured" rather than stopping the app from starting.
+fn optional_secret(account: &str) -> Option<Zeroizing<String>> {
+    keyring::Entry::new("devspace", account)
+        .ok()?
+        .get_password()
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(Zeroizing::new)
+}
+
+/// Stores the Google OAuth client in the OS keychain (the sign-in screen's
+/// fallback when it is not already supplied by `.env` or `storage.txt`).
+pub fn save_google_credentials(client_id: &str, client_secret: &str) -> Result<(), String> {
+    let client_id = client_id.trim();
+    let client_secret = client_secret.trim();
+    if client_id.is_empty() || client_secret.is_empty() {
+        return Err("Enter both the Google OAuth client id and client secret".into());
+    }
+    keyring::Entry::new("devspace", "google_client_id")
+        .and_then(|e| e.set_password(client_id))
+        .map_err(|_| "Couldn't save the Google client id in the system keychain".to_string())?;
+    keyring::Entry::new("devspace", "google_client_secret")
+        .and_then(|e| e.set_password(client_secret))
+        .map_err(|_| "Couldn't save the Google client secret in the system keychain".to_string())?;
+    Ok(())
 }
 
 fn is_local(host: &str) -> bool {
@@ -116,16 +153,43 @@ impl Storage {
             secret_key: password("s3_secret_key", "s3")?,
         })?;
         objects.ensure_bucket()?;
+        let env_setting = |key: &str, env_key: &str| {
+            lookup(&env, key)
+                .or_else(|| std::env::var(env_key).ok().filter(|v| !v.trim().is_empty()))
+                .or_else(|| lookup(&text, key))
+        };
+        let client_id = env_setting("google_client_id", "GOOGLE_CLIENT_ID").or_else(|| {
+            optional_secret("google_client_id").map(|secret| secret.as_str().to_owned())
+        });
+        let client_secret = env_setting("google_client_secret", "GOOGLE_CLIENT_SECRET")
+            .map(Zeroizing::new)
+            .or_else(|| optional_secret("google_client_secret"));
+        let google = match (client_id, client_secret) {
+            (Some(client_id), Some(client_secret)) => Some(GoogleCredentials {
+                client_id,
+                client_secret,
+            }),
+            _ => None,
+        };
         Ok(Self {
             mysql,
             objects: Arc::new(objects),
             machine_id: machine_id(root)?,
+            google,
         })
     }
 
     /// Opens a connection for this machine.
     pub fn connect(&self) -> Result<Connection, StorageError> {
         Connection::open(&self.mysql, &self.machine_id)
+    }
+
+    /// Opens a connection already scoped to `user_id`, for background work
+    /// that runs on behalf of the signed-in account.
+    pub fn connect_as(&self, user_id: i64) -> Result<Connection, StorageError> {
+        let conn = self.connect()?;
+        conn.set_user(Some(user_id));
+        Ok(conn)
     }
 }
 
@@ -223,6 +287,11 @@ pub fn scratch_connection() -> Connection {
     conn.set_scratch(database);
     crate::run_migrations(&conn).expect("migrate");
     crate::register_machine(&conn, "test").expect("register");
+    // Tests run as a default user; multi-user tests switch with `set_user`.
+    let user =
+        crate::users::UserRepo::find_or_create(&conn, "test-user", "test@example.com", "Test", 0)
+            .expect("test user");
+    conn.set_user(Some(user.id));
     conn
 }
 

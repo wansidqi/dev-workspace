@@ -7,10 +7,11 @@ pub struct RepoRepo;
 
 impl RepoRepo {
     pub fn insert(conn: &Connection, repo: &Repo) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.transaction(|| {
             conn.execute(
-                "INSERT INTO repos (id, project_id, name) VALUES (?1, ?2, ?3)",
-                params![repo.id.0, repo.project_id.0, repo.name],
+                "INSERT INTO repos (id, project_id, name, user_id) VALUES (?1, ?2, ?3, ?4)",
+                params![repo.id.0, repo.project_id.0, repo.name, user],
             )?;
             conn.execute(
                 "INSERT INTO repo_paths (repo_id, machine_id, path) VALUES (?1, ?2, ?3)",
@@ -21,9 +22,10 @@ impl RepoRepo {
     }
 
     pub fn get(conn: &Connection, id: RepoId) -> Result<Option<Repo>, StorageError> {
+        let user = conn.user_id()?;
         conn.query_opt(
-            "SELECT r.id, r.project_id, COALESCE(p.path, ''), r.name FROM repos r LEFT JOIN repo_paths p ON p.repo_id = r.id AND p.machine_id = ?2 WHERE r.id = ?1",
-            params![id.0, conn.machine_id()],
+            "SELECT r.id, r.project_id, COALESCE(p.path, ''), r.name FROM repos r LEFT JOIN repo_paths p ON p.repo_id = r.id AND p.machine_id = ?2 WHERE r.id = ?1 AND r.user_id = ?3",
+            params![id.0, conn.machine_id(), user],
             Self::from_row,
         )
     }
@@ -32,12 +34,17 @@ impl RepoRepo {
         conn: &Connection,
         project_id: ProjectId,
     ) -> Result<Vec<Repo>, StorageError> {
-        let rows = conn.query("SELECT r.id, r.project_id, COALESCE(p.path, ''), r.name FROM repos r LEFT JOIN repo_paths p ON p.repo_id = r.id AND p.machine_id = ?2 WHERE r.project_id = ?1 ORDER BY r.id", params![project_id.0, conn.machine_id()], Self::from_row)?;
+        let user = conn.user_id()?;
+        let rows = conn.query("SELECT r.id, r.project_id, COALESCE(p.path, ''), r.name FROM repos r LEFT JOIN repo_paths p ON p.repo_id = r.id AND p.machine_id = ?2 WHERE r.project_id = ?1 AND r.user_id = ?3 ORDER BY r.id", params![project_id.0, conn.machine_id(), user], Self::from_row)?;
         Ok(rows)
     }
 
     pub fn delete(conn: &Connection, id: RepoId) -> Result<(), StorageError> {
-        conn.execute("DELETE FROM repos WHERE id = ?1", params![id.0])?;
+        let user = conn.user_id()?;
+        conn.execute(
+            "DELETE FROM repos WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
+        )?;
         Ok(())
     }
 

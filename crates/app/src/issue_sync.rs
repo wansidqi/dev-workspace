@@ -134,6 +134,19 @@ impl IssueSync {
         sync
     }
 
+    /// Drops pending state after signing out so nothing from the previous
+    /// account is applied or shown to the next one.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.last_project = None;
+        self.pulling = false;
+        self.busy = 0;
+        self.flush_scheduled = false;
+        self.error = None;
+        self.notice = None;
+        cx.notify();
+    }
+
     /// Whether the GitHub integration is switched on in Settings.
     pub fn enabled(&self, cx: &gpui::App) -> bool {
         self.settings.read(cx).get().github_enabled

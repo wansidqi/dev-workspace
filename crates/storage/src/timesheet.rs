@@ -12,11 +12,12 @@ pub struct TimesheetRepo;
 impl TimesheetRepo {
     /// The saved settings, or the defaults before the first save.
     pub fn settings(conn: &Connection) -> Result<TimesheetSettings, StorageError> {
+        let user = conn.user_id()?;
         let saved = conn.query_opt(
             "SELECT name, role, title, authors, min_rows, est_base, est_line_factor, \
                  est_per_extra_commit, est_per_extra_day, est_max_per_day \
-                 FROM timesheet_settings WHERE id = 1",
-            [],
+                 FROM timesheet_settings WHERE user_id = ?1",
+            params![user],
             |r| {
                 Ok(TimesheetSettings {
                     name: r.get(0)?,
@@ -41,15 +42,17 @@ impl TimesheetRepo {
         conn: &Connection,
         settings: &TimesheetSettings,
     ) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         let e = &settings.estimate;
         conn.execute(
-            "INSERT INTO timesheet_settings (id, name, role, title, authors, min_rows, est_base, \
+            "INSERT INTO timesheet_settings (user_id, name, role, title, authors, min_rows, est_base, \
              est_line_factor, est_per_extra_commit, est_per_extra_day, est_max_per_day) \
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-             ON DUPLICATE KEY UPDATE name = ?1, role = ?2, title = ?3, authors = ?4, \
-             min_rows = ?5, est_base = ?6, est_line_factor = ?7, est_per_extra_commit = ?8, \
-             est_per_extra_day = ?9, est_max_per_day = ?10",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             ON DUPLICATE KEY UPDATE name = ?2, role = ?3, title = ?4, authors = ?5, \
+             min_rows = ?6, est_base = ?7, est_line_factor = ?8, est_per_extra_commit = ?9, \
+             est_per_extra_day = ?10, est_max_per_day = ?11",
             params![
+                user,
                 settings.name,
                 settings.role,
                 settings.title,
@@ -67,9 +70,10 @@ impl TimesheetRepo {
 
     /// The month's remarks, or `None` if the month has never been saved.
     pub fn remarks(conn: &Connection, month: &str) -> Result<Option<String>, StorageError> {
+        let user = conn.user_id()?;
         conn.query_opt(
-            "SELECT remarks FROM timesheet_reports WHERE month = ?1",
-            params![month],
+            "SELECT remarks FROM timesheet_reports WHERE user_id = ?1 AND month = ?2",
+            params![user, month],
             |r| r.get(0),
         )
     }
@@ -82,23 +86,24 @@ impl TimesheetRepo {
         remarks: &str,
         tables: &[(ProjectId, Vec<TimesheetRow>)],
     ) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.transaction(|| {
             conn.execute(
-                "INSERT INTO timesheet_reports (month, remarks) VALUES (?1, ?2) \
-             ON DUPLICATE KEY UPDATE remarks = ?2",
-                params![month, remarks],
+                "INSERT INTO timesheet_reports (user_id, month, remarks) VALUES (?1, ?2, ?3) \
+             ON DUPLICATE KEY UPDATE remarks = ?3",
+                params![user, month, remarks],
             )?;
             for (project, rows) in tables {
                 // Commit snapshots go with their rows (ON DELETE CASCADE).
                 conn.execute(
-                    "DELETE FROM timesheet_rows WHERE project_id = ?1 AND month = ?2",
-                    params![project.0, month],
+                    "DELETE FROM timesheet_rows WHERE project_id = ?1 AND month = ?2 AND user_id = ?3",
+                    params![project.0, month, user],
                 )?;
                 for (position, row) in rows.iter().enumerate() {
                     conn.execute(
                         "INSERT INTO timesheet_rows (project_id, month, `key`, title, date_from, \
-                     date_to, hours, auto, source, position) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     date_to, hours, auto, source, position, user_id) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         params![
                             project.0,
                             month,
@@ -110,15 +115,16 @@ impl TimesheetRepo {
                             row.auto,
                             row.source.as_str(),
                             i64::try_from(position).unwrap_or(i64::MAX),
+                            user,
                         ],
                     )?;
                     let row_id = conn.last_insert_rowid();
                     for c in &row.commits {
                         conn.execute(
                             "INSERT IGNORE INTO timesheet_commits \
-                         (row_id, repo, hash, subject, date, `lines`) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![row_id, c.repo, c.hash, c.subject, c.date, c.lines],
+                         (row_id, repo, hash, subject, date, `lines`, user_id) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![row_id, c.repo, c.hash, c.subject, c.date, c.lines, user],
                         )?;
                     }
                 }
@@ -133,10 +139,11 @@ impl TimesheetRepo {
         project: ProjectId,
         month: &str,
     ) -> Result<Vec<TimesheetRow>, StorageError> {
+        let user = conn.user_id()?;
         let mut rows = conn.query(
             "SELECT id, `key`, title, date_from, date_to, hours, auto, source FROM timesheet_rows \
-             WHERE project_id = ?1 AND month = ?2 ORDER BY position",
-            params![project.0, month],
+             WHERE project_id = ?1 AND month = ?2 AND user_id = ?3 ORDER BY position",
+            params![project.0, month, user],
             |r| {
                 let source: String = r.get(7)?;
                 Ok((
@@ -161,8 +168,8 @@ impl TimesheetRepo {
         for (id, row) in &mut rows {
             row.commits = conn.query(
                 "SELECT repo, hash, subject, date, `lines` FROM timesheet_commits \
-             WHERE row_id = ?1 ORDER BY date, repo, hash",
-                params![*id],
+             WHERE row_id = ?1 AND user_id = ?2 ORDER BY date, repo, hash",
+                params![*id, user],
                 |r| {
                     Ok(TimesheetCommit {
                         repo: r.get(0)?,

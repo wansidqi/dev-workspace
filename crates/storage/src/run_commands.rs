@@ -9,18 +9,27 @@ pub struct RunCommandRepo;
 
 impl RunCommandRepo {
     pub fn insert(conn: &Connection, cmd: &RunCommand) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
-            "INSERT INTO run_commands (id, project_id, name, command, cwd) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![cmd.id.0, cmd.project_id.0, cmd.name, cmd.command, cmd.cwd],
+            "INSERT INTO run_commands (id, project_id, name, command, cwd, user_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                cmd.id.0,
+                cmd.project_id.0,
+                cmd.name,
+                cmd.command,
+                cmd.cwd,
+                user
+            ],
         )?;
         Ok(())
     }
 
     pub fn get(conn: &Connection, id: RunCommandId) -> Result<Option<RunCommand>, StorageError> {
+        let user = conn.user_id()?;
         conn.query_opt(
-            "SELECT id, project_id, name, command, cwd FROM run_commands WHERE id = ?1",
-            params![id.0],
+            "SELECT id, project_id, name, command, cwd FROM run_commands WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
             Self::from_row,
         )
     }
@@ -30,10 +39,11 @@ impl RunCommandRepo {
         conn: &Connection,
         project_id: ProjectId,
     ) -> Result<Vec<RunCommand>, StorageError> {
+        let user = conn.user_id()?;
         let rows = conn.query(
             "SELECT id, project_id, name, command, cwd FROM run_commands \
-             WHERE project_id = ?1 ORDER BY id",
-            params![project_id.0],
+             WHERE project_id = ?1 AND user_id = ?2 ORDER BY id",
+            params![project_id.0, user],
             Self::from_row,
         )?;
         Ok(rows)
@@ -41,15 +51,20 @@ impl RunCommandRepo {
 
     /// Updates name, command and cwd; the owning project never changes.
     pub fn update(conn: &Connection, cmd: &RunCommand) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
         conn.execute(
-            "UPDATE run_commands SET name = ?2, command = ?3, cwd = ?4 WHERE id = ?1",
-            params![cmd.id.0, cmd.name, cmd.command, cmd.cwd],
+            "UPDATE run_commands SET name = ?2, command = ?3, cwd = ?4 WHERE id = ?1 AND user_id = ?5",
+            params![cmd.id.0, cmd.name, cmd.command, cmd.cwd, user],
         )?;
         Ok(())
     }
 
     pub fn delete(conn: &Connection, id: RunCommandId) -> Result<(), StorageError> {
-        conn.execute("DELETE FROM run_commands WHERE id = ?1", params![id.0])?;
+        let user = conn.user_id()?;
+        conn.execute(
+            "DELETE FROM run_commands WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
+        )?;
         Ok(())
     }
 
