@@ -17,6 +17,12 @@ use crate::{ObjectStore, S3Config, S3ObjectStore, StorageError};
 const SETTINGS_FILE: &str = "storage.txt";
 const MACHINE_FILE: &str = "machine-id";
 
+/// TLS is required for any server but this machine, unless `mysql_tls=off`
+/// says the link is already encrypted (a VPN such as Tailscale).
+fn require_tls(host: &str, setting: Option<&str>) -> bool {
+    !is_local(host) && setting != Some("off")
+}
+
 /// Everything needed to open connections, shared with background tasks.
 #[derive(Clone)]
 pub struct Storage {
@@ -64,7 +70,7 @@ impl Storage {
         };
         let host = value("mysql_host")?;
         let mysql = MysqlConfig {
-            require_tls: !is_local(&host),
+            require_tls: require_tls(&host, value("mysql_tls").ok().as_deref()),
             port: value("mysql_port")?
                 .parse()
                 .map_err(|_| failure("mysql_port is not a number"))?,
@@ -194,6 +200,14 @@ pub fn scratch_connection() -> Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_is_dropped_only_for_this_machine_or_when_asked() {
+        assert!(!require_tls("127.0.0.1", None));
+        assert!(require_tls("db.example.com", None));
+        assert!(require_tls("db.example.com", Some("on")));
+        assert!(!require_tls("db.example.com", Some("off")));
+    }
 
     #[test]
     fn ids_only_increase_and_keys_are_safe() {

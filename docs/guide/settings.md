@@ -29,7 +29,7 @@ Both must be running when you start the app, or it will not open.
 
 Settings → Data shows the local data folder, with a **Show in folder** button. Inside it:
 
-- `storage.txt`: the server addresses and user names, as `key=value` lines. Edit it and restart the app to use other servers. A server that is not on this computer must use TLS for MySQL. Passwords are not in this file: they are read from your system keychain (service `devspace`, accounts `mysql` and `s3`). There is no screen for these settings yet.
+- `storage.txt`: the server addresses and user names, as `key=value` lines. Edit it and restart the app to use other servers. A MySQL server that is not on this computer must use TLS with a certificate this computer trusts. If the connection is already encrypted by a VPN such as Tailscale, you can add `mysql_tls=off`. Never do that over the open internet or a shared network. Passwords are not in this file: they are read from your system keychain (service `devspace`, accounts `mysql` and `s3`). There is no screen for these settings yet.
 - `machine-id`: identifies this computer.
 - `settings.txt`: the settings on this page.
 - `cache/`: copies of attachments you opened.
