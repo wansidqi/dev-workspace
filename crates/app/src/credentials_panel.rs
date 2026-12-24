@@ -43,8 +43,8 @@ pub struct CredentialsPanel {
     username_input: Entity<TextInput>,
     host_input: Entity<TextInput>,
     value_input: Entity<TextInput>,
-    passphrase_input: Entity<TextInput>,
-    /// The passphrase typed again, when choosing one.
+    pin_input: Entity<TextInput>,
+    /// The pin typed again, when choosing one.
     repeat_input: Entity<TextInput>,
     /// The key is being derived.
     unlocking: bool,
@@ -89,9 +89,9 @@ impl CredentialsPanel {
         let host_input = plain(cx, "Host, IP or link (optional)");
         let value_input = plain(cx, "Secret value");
         value_input.update(cx, |input, _| input.masked = true);
-        let passphrase_input = plain(cx, "Master passphrase");
+        let pin_input = plain(cx, "6-digit PIN");
         let repeat_input = plain(cx, "Type it again");
-        for input in [&passphrase_input, &repeat_input] {
+        for input in [&pin_input, &repeat_input] {
             input.update(cx, |input, _| input.masked = true);
             let me = cx.weak_entity();
             input.update(cx, |input, _| {
@@ -158,7 +158,7 @@ impl CredentialsPanel {
             username_input,
             host_input,
             value_input,
-            passphrase_input,
+            pin_input,
             repeat_input,
             unlocking: false,
             rename_input,
@@ -291,7 +291,7 @@ impl CredentialsPanel {
         cx.notify();
     }
 
-    /// Derives the key from the typed passphrase, off the UI thread.
+    /// Derives the key from the typed pin, off the UI thread.
     fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.unlocking {
             return;
@@ -304,8 +304,8 @@ impl CredentialsPanel {
                 return;
             }
         };
-        let passphrase = Secret::new(self.passphrase_input.read(cx).content.to_string());
-        if passphrase.is_empty() {
+        let pin = Secret::new(self.pin_input.read(cx).content.to_string());
+        if pin.is_empty() {
             return;
         }
         if record.is_none() {
@@ -315,8 +315,8 @@ impl CredentialsPanel {
                 window.focus(&handle, cx);
                 return;
             }
-            if *repeat != *passphrase {
-                self.notice = Some(("The two passphrases differ".into(), true));
+            if *repeat != *pin {
+                self.notice = Some(("The two PINs differ".into(), true));
                 cx.notify();
                 return;
             }
@@ -325,16 +325,16 @@ impl CredentialsPanel {
         self.notice = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    match record {
-                        Some(record) => record.unlock(&passphrase).map(|vault| (vault, None)),
-                        None => VaultRecord::create(&passphrase)
-                            .map(|(record, vault)| (vault, Some(record))),
-                    }
-                })
-                .await;
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        match record {
+                            Some(record) => record.unlock(&pin).map(|vault| (vault, None)),
+                            None => VaultRecord::create(&pin)
+                                .map(|(record, vault)| (vault, Some(record))),
+                        }
+                    })
+                    .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.unlocking = false;
                 let opened = result.map_err(|e| e.to_string()).and_then(|(vault, new)| {
@@ -343,7 +343,7 @@ impl CredentialsPanel {
                 });
                 match opened {
                     Ok(()) => {
-                        for input in [&this.passphrase_input, &this.repeat_input] {
+                        for input in [&this.pin_input, &this.repeat_input] {
                             input.update(cx, |i, cx| i.reset(window, cx));
                         }
                         this.notice = Some(("Vault unlocked".into(), false));
@@ -356,19 +356,19 @@ impl CredentialsPanel {
         .detach();
     }
 
-    /// Asks for the passphrase, or has the user choose one the first time.
+    /// Asks for the pin, or has the user choose one the first time.
     fn unlock_form(&self, choosing: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
         let (title, hint) = if choosing {
             (
-                "Choose a master passphrase",
-                "At least 12 characters. It unlocks your credentials on every computer and is \
-                 not stored anywhere: if you forget it, they cannot be recovered.",
+                "Choose a 6-digit PIN",
+                "It unlocks your credentials on every computer and is not stored anywhere: if you \
+                 forget it, they cannot be recovered.",
             )
         } else {
             (
                 "Vault locked",
-                "Enter your master passphrase. It is asked once each time the app starts.",
+                "Enter your PIN. It is asked once each time the app starts.",
             )
         };
         div()
@@ -396,9 +396,9 @@ impl CredentialsPanel {
                     ),
             )
             .child(div().t_small().text_color(theme.text_secondary).child(hint))
-            .child(self.field("PASSPHRASE", &self.passphrase_input))
+            .child(self.field("PIN", &self.pin_input))
             .when(choosing, |el| {
-                el.child(self.field("REPEAT PASSPHRASE", &self.repeat_input))
+                el.child(self.field("REPEAT PIN", &self.repeat_input))
             })
             .child(
                 div().flex().child(
@@ -410,7 +410,7 @@ impl CredentialsPanel {
                         if self.unlocking {
                             "Working…"
                         } else if choosing {
-                            "Set passphrase"
+                            "Set PIN"
                         } else {
                             "Unlock"
                         },
@@ -968,7 +968,7 @@ impl gpui::Focusable for CredentialsPanel {
         if self.state.read(cx).vault_unlocked() {
             self.label_input.read(cx).focus_handle.clone()
         } else {
-            self.passphrase_input.read(cx).focus_handle.clone()
+            self.pin_input.read(cx).focus_handle.clone()
         }
     }
 }
@@ -1061,7 +1061,7 @@ impl Render for CredentialsPanel {
                                     .t_small()
                                     .text_color(theme.text_secondary)
                                     .child(
-                                        "Encrypted with a key made from your master passphrase, which is not \
+                                        "Encrypted with a key made from your PIN, which is not \
                                          stored anywhere. Values are never logged. \
                                          The pencil beside a name edits it in place: name, username, \
                                          host or link, and a new password if you type one. \

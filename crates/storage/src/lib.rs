@@ -47,7 +47,7 @@ pub use search_content::NoteTextHit;
 pub use sqlite_import::{import_sqlite, SqliteImportReport};
 pub use tasks::TaskRepo;
 pub use timesheet::TimesheetRepo;
-pub use vault::{Secret, Vault, VaultError, VaultRecord, MIN_PASSPHRASE_CHARS};
+pub use vault::{Secret, Vault, VaultError, VaultRecord, PIN_DIGITS};
 pub use vault_record::VaultRepo;
 
 #[derive(Debug, thiserror::Error)]

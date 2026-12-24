@@ -6,7 +6,7 @@ use crate::{StorageError, VaultRecord};
 pub struct VaultRepo;
 
 impl VaultRepo {
-    /// The vault's settings, or `None` before a passphrase was ever set.
+    /// The vault's settings, or `None` before a PIN was ever set.
     pub fn load(conn: &Connection) -> Result<Option<VaultRecord>, StorageError> {
         conn.query_opt(
             "SELECT salt, memory_kib, passes, nonce, check_value FROM vault WHERE id = 1",
@@ -23,7 +23,7 @@ impl VaultRepo {
         )
     }
 
-    /// Saves a new vault. Fails if one exists, so a passphrase set on another
+    /// Saves a new vault. Fails if one exists, so a PIN set on another
     /// computer is never overwritten.
     pub fn create(conn: &Connection, record: &VaultRecord) -> Result<(), StorageError> {
         conn.execute(
@@ -41,7 +41,7 @@ impl VaultRepo {
         .map_err(|e| {
             if is_duplicate(&e) {
                 StorageError::Domain(anyhow::anyhow!(
-                    "a passphrase was already set on another computer; unlock with that one"
+                    "a PIN was already set on another computer; unlock with that one"
                 ))
             } else {
                 e
@@ -59,7 +59,7 @@ mod tests {
     fn saved_once_and_read_back() {
         let conn = scratch_connection();
         assert_eq!(VaultRepo::load(&conn).unwrap(), None);
-        let (record, _) = crate::VaultRecord::create("a long passphrase").unwrap();
+        let (record, _) = crate::VaultRecord::create("123456").unwrap();
         VaultRepo::create(&conn, &record).unwrap();
         assert_eq!(VaultRepo::load(&conn).unwrap(), Some(record.clone()));
         assert!(VaultRepo::create(&conn, &record).is_err());

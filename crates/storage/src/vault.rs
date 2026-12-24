@@ -2,10 +2,10 @@
 //!
 //! Secrets are sealed with XChaCha20-Poly1305. Its 24-byte nonce is large
 //! enough to draw at random for every secret without a realistic chance of
-//! reuse. The 32-byte key is derived with Argon2id from a master passphrase,
+//! reuse. The 32-byte key is derived with Argon2id from the user's PIN,
 //! so it works on any computer and is never stored anywhere. The database
 //! holds only the salt, the cost settings and an encrypted check value that
-//! tells a wrong passphrase apart ([`VaultRecord`]).
+//! tells a wrong PIN apart ([`VaultRecord`]).
 //!
 //! Nothing here logs or formats a secret, and error messages never contain
 //! one. Decrypted data comes back in [`Zeroizing`] so it is wiped on drop.
@@ -21,11 +21,13 @@ const KEY_LEN: usize = 32;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 
-/// Shortest master passphrase accepted for a new vault, in characters.
-pub const MIN_PASSPHRASE_CHARS: usize = 12;
+/// Digits in the PIN of a new vault. The user chose convenience: a million
+/// possibilities can be searched by someone holding a copy of the database, so
+/// the derivation below is made as costly as is comfortable.
+pub const PIN_DIGITS: usize = 6;
 
-/// Argon2id cost for new vaults: 64 MiB, 3 passes.
-const MEMORY_KIB: u32 = 64 * 1024;
+/// Argon2id cost for new vaults: 256 MiB, 3 passes.
+const MEMORY_KIB: u32 = 256 * 1024;
 const PASSES: u32 = 3;
 /// Limits on stored settings, so an edited row cannot exhaust the machine or
 /// quietly weaken the derivation.
@@ -48,10 +50,10 @@ pub enum VaultError {
          Edit it and type the secret again"
     )]
     Decrypt,
-    #[error("wrong passphrase")]
-    WrongPassphrase,
-    #[error("the passphrase needs at least {MIN_PASSPHRASE_CHARS} characters")]
-    ShortPassphrase,
+    #[error("wrong PIN")]
+    WrongPin,
+    #[error("the PIN must be {PIN_DIGITS} digits")]
+    InvalidPin,
     #[error("the stored vault settings are not valid")]
     BadSettings,
 }
@@ -67,7 +69,7 @@ pub struct VaultRecord {
 }
 
 fn derive(
-    passphrase: &str,
+    pin: &str,
     salt: &[u8],
     memory_kib: u32,
     passes: u32,
@@ -82,20 +84,20 @@ fn derive(
         Params::new(memory_kib, passes, 1, Some(KEY_LEN)).map_err(|_| VaultError::BadSettings)?;
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
+        .hash_password_into(pin.as_bytes(), salt, key.as_mut())
         .map_err(|_| VaultError::BadSettings)?;
     Ok(key)
 }
 
 impl VaultRecord {
     /// Sets up a new vault. Deliberately slow: call it off the UI thread.
-    pub fn create(passphrase: &str) -> Result<(Self, Vault), VaultError> {
-        if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
-            return Err(VaultError::ShortPassphrase);
+    pub fn create(pin: &str) -> Result<(Self, Vault), VaultError> {
+        if pin.len() != PIN_DIGITS || !pin.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(VaultError::InvalidPin);
         }
         let mut salt = vec![0u8; SALT_LEN];
         OsRng.fill_bytes(&mut salt);
-        let key = derive(passphrase, &salt, MEMORY_KIB, PASSES)?;
+        let key = derive(pin, &salt, MEMORY_KIB, PASSES)?;
         let vault = Vault::from_key(&key);
         let sealed = vault.seal(CHECK_BINDING, CHECK_TEXT)?;
         let record = Self {
@@ -108,14 +110,14 @@ impl VaultRecord {
         Ok((record, vault))
     }
 
-    /// Derives the key from `passphrase` and checks it. Deliberately slow:
+    /// Derives the key from `pin` and checks it. Deliberately slow:
     /// call it off the UI thread.
-    pub fn unlock(&self, passphrase: &str) -> Result<Vault, VaultError> {
-        let key = derive(passphrase, &self.salt, self.memory_kib, self.passes)?;
+    pub fn unlock(&self, pin: &str) -> Result<Vault, VaultError> {
+        let key = derive(pin, &self.salt, self.memory_kib, self.passes)?;
         let vault = Vault::from_key(&key);
         match vault.open_sealed(CHECK_BINDING, &self.nonce, &self.check) {
             Ok(text) if text.as_slice() == CHECK_TEXT => Ok(vault),
-            _ => Err(VaultError::WrongPassphrase),
+            _ => Err(VaultError::WrongPin),
         }
     }
 }
@@ -215,33 +217,32 @@ mod tests {
     }
 
     #[test]
-    fn the_same_passphrase_unlocks_and_another_does_not() {
-        let (record, vault) = VaultRecord::create("correct horse battery").unwrap();
+    fn the_same_pin_unlocks_and_another_does_not() {
+        let (record, vault) = VaultRecord::create("481516").unwrap();
         let sealed = vault.seal(b"b", b"secret").unwrap();
         // What another computer does with only the stored record.
-        let again = record.clone().unlock("correct horse battery").unwrap();
+        let again = record.clone().unlock("481516").unwrap();
         let plain = again
             .open_sealed(b"b", &sealed.nonce, &sealed.ciphertext)
             .unwrap();
         assert_eq!(plain.as_slice(), b"secret");
-        assert!(matches!(
-            record.unlock("correct horse batterz"),
-            Err(VaultError::WrongPassphrase)
-        ));
-        let (other, _) = VaultRecord::create("correct horse battery").unwrap();
+        assert!(matches!(record.unlock("481517"), Err(VaultError::WrongPin)));
+        let (other, _) = VaultRecord::create("481516").unwrap();
         assert_ne!(other.salt, record.salt);
     }
 
     #[test]
-    fn short_passphrases_and_weakened_settings_are_refused() {
-        assert!(matches!(
-            VaultRecord::create("elevenchars"),
-            Err(VaultError::ShortPassphrase)
-        ));
-        let (mut record, _) = VaultRecord::create("twelve chars").unwrap();
+    fn other_pins_and_weakened_settings_are_refused() {
+        for bad in ["12345", "1234567", "12345a", "", "١٢٣٤٥٦"] {
+            assert!(
+                matches!(VaultRecord::create(bad), Err(VaultError::InvalidPin)),
+                "{bad:?}"
+            );
+        }
+        let (mut record, _) = VaultRecord::create("000000").unwrap();
         record.memory_kib = 8;
         assert!(matches!(
-            record.unlock("twelve chars"),
+            record.unlock("000000"),
             Err(VaultError::BadSettings)
         ));
     }

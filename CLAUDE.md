@@ -9,12 +9,12 @@ Guidance for Claude when working in this repository.
 - **Metadata** is in MySQL 8 (`storage/src/db.rs`, schema in `mysql_db.rs`). Migrations run one DDL statement at a time, so each must be safe to repeat. Placeholders are written `?1`, `?2`.
 - **Note bodies and attachments** are in S3-compatible object storage (`objects.rs`). `Note::file_path` and `Attachment::file_path` hold the object key. There are no linked attachments.
 - **Ids** come from `new_id()`, never from counting rows: several machines share the database.
-- **Credentials key:** derived with Argon2id from a master passphrase (`vault.rs`), never stored; this replaces the keychain master key. The salt and check value are in the `vault` table. Credentials imported from SQLite must be typed again.
+- **Credentials key:** derived with Argon2id from a 6-digit PIN (`vault.rs`; the user's choice over a passphrase), never stored; this replaces the keychain master key. The salt and check value are in the `vault` table. Credentials imported from SQLite must be typed again.
 - **Per machine:** `repo_paths` and `project_folders`.
 - MySQL will not cascade more than 15 levels: delete task trees through `TaskRepo` / `ProjectRepo`.
 - **Tests** need a real MySQL: `scripts/test.sh` (each test gets a throwaway database).
 - SQLite (`migrations.rs`, `sqlite_import.rs`) remains only for the one-time import (`examples/mysql_init.rs`).
-- **Not done:** backup/export/import, a connection settings screen, database and storage calls off the UI thread, changing the vault passphrase, resetting a repo path.
+- **Not done:** backup/export/import, a connection settings screen, database and storage calls off the UI thread, changing the vault PIN, resetting a repo path.
 
 ## Project overview
 

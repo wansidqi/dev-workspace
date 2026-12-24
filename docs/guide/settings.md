@@ -40,7 +40,7 @@ Settings → Data shows the local data folder, with a **Show in folder** button.
 Computers that use the same database share projects, tasks and notes. A change made elsewhere shows when you next select the project. If two computers edit the same note, the last save wins.
 
 - Repository paths and project folders belong to each computer. A repository linked elsewhere shows as unreadable; there is no way yet to set its path without linking it again, which removes its commit mappings.
-- Saved credentials open on every computer with your master passphrase. See [Credentials vault](topic:credentials).
+- Saved credentials open on every computer with your PIN. See [Credentials vault](topic:credentials).
 
 ## Backup, export and import
 

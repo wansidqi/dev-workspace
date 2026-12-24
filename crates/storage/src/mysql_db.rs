@@ -198,7 +198,7 @@ const MIGRATIONS: &[(i64, &[&str])] = &[
         ],
     ),
     (
-        // The salt and check value of the passphrase-derived credentials key.
+        // The salt and check value of the PIN-derived credentials key.
         2,
         &["CREATE TABLE IF NOT EXISTS vault (
         id          TINYINT NOT NULL PRIMARY KEY CHECK (id = 1),

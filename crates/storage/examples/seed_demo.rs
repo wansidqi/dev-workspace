@@ -9,7 +9,7 @@
 use devspace_core::*;
 use devspace_storage::*;
 
-const PASSPHRASE: &str = "devspace-demo-passphrase";
+const PASSPHRASE: &str = "123456";
 
 /// A small xorshift generator: demo data needs variety, not quality.
 struct Random(u64);
@@ -186,6 +186,6 @@ fn main() -> anyhow::Result<()> {
             )?;
         }
     }
-    println!("seeded {} projects; passphrase: {PASSPHRASE}", names.len());
+    println!("seeded {} projects; PIN: {PASSPHRASE}", names.len());
     Ok(())
 }

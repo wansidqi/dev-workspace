@@ -11,24 +11,24 @@ use devspace_storage::new_id;
 use devspace_storage::{CredentialRepo, Secret, Vault, VaultRecord, VaultRepo};
 
 impl AppState {
-    /// The unlocked vault, or a message asking for the passphrase.
+    /// The unlocked vault, or a message asking for the PIN.
     fn unlocked(&self) -> Result<&Vault, String> {
         self.vault
             .as_ref()
-            .ok_or_else(|| "Unlock the vault with your passphrase first".to_string())
+            .ok_or_else(|| "Unlock the vault with your PIN first".to_string())
     }
 
     pub fn vault_unlocked(&self) -> bool {
         self.vault.is_some()
     }
 
-    /// The stored vault settings; `None` means no passphrase was set yet.
+    /// The stored vault settings; `None` means no PIN was set yet.
     pub fn vault_record(&self) -> Result<Option<VaultRecord>, String> {
         VaultRepo::load(&self.conn).map_err(|e| e.to_string())
     }
 
     /// Keeps the key for the rest of this run. `new_record` is given when the
-    /// passphrase was just chosen, and is saved first.
+    /// PIN was just chosen, and is saved first.
     pub fn open_vault(
         &mut self,
         vault: Vault,
@@ -174,14 +174,14 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_vault_refuses_and_a_new_passphrase_is_saved_once() {
+    fn a_locked_vault_refuses_and_a_new_pin_is_saved_once() {
         let mut state = state();
         state.vault = None;
         assert!(state
             .add_credential("a", CredentialKind::Token, "", "", "x")
             .is_err());
         assert!(state.vault_record().unwrap().is_none());
-        let (record, vault) = VaultRecord::create("a long passphrase").unwrap();
+        let (record, vault) = VaultRecord::create("123456").unwrap();
         state.open_vault(vault, Some(&record)).unwrap();
         assert!(state.vault_unlocked());
         assert_eq!(state.vault_record().unwrap(), Some(record));
