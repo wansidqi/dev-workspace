@@ -1,8 +1,9 @@
 //! Where the database and object storage are, and this machine's identity.
 //!
 //! `storage.txt` (key=value) in the data directory holds addresses and user
-//! names. The MySQL password and object storage secret are only ever read from
-//! the OS keychain (service `devspace`, accounts `mysql` and `s3`).
+//! names, and the passwords come from the OS keychain (service `devspace`,
+//! accounts `mysql` and `s3`). An optional `.env` beside it overrides either,
+//! for users who prefer one file; a password written there is plain text.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -16,11 +17,32 @@ use crate::{ObjectStore, S3Config, S3ObjectStore, StorageError};
 
 const SETTINGS_FILE: &str = "storage.txt";
 const MACHINE_FILE: &str = "machine-id";
+const ENV_FILE: &str = ".env";
 
 /// TLS is required for any server but this machine, unless `mysql_tls=off`
 /// says the link is already encrypted (a VPN such as Tailscale).
 fn require_tls(host: &str, setting: Option<&str>) -> bool {
     !is_local(host) && setting != Some("off")
+}
+
+/// The last non-empty value of `key` in `key=value` text. Keys match in any
+/// case, so `.env` can use `MYSQL_HOST`. Lines starting with `#` are comments;
+/// a `#` later in a line belongs to the value, as passwords may contain one.
+fn lookup(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+        .map(|(_, v)| {
+            let v = v.trim();
+            ['"', '\'']
+                .iter()
+                .find_map(|q| v.strip_prefix(*q)?.strip_suffix(*q))
+                .unwrap_or(v)
+                .to_owned()
+        })
+        .rfind(|v| !v.is_empty())
 }
 
 /// Everything needed to open connections, shared with background tasks.
@@ -61,12 +83,19 @@ impl Storage {
             )?;
         }
         let text = std::fs::read_to_string(&file)?;
+        let env = Zeroizing::new(match std::fs::read_to_string(root.join(ENV_FILE)) {
+            Ok(env) => env,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        });
         let value = |key: &str| {
-            text.lines()
-                .filter_map(|line| line.split_once('='))
-                .find(|(k, _)| k.trim() == key)
-                .map(|(_, v)| v.trim().to_owned())
+            lookup(&env, key)
+                .or_else(|| lookup(&text, key))
                 .ok_or_else(|| failure(format!("{SETTINGS_FILE} has no `{key}`")))
+        };
+        let password = |key: &str, account: &str| match lookup(&env, key) {
+            Some(written) => Ok(Zeroizing::new(written)),
+            None => secret(account),
         };
         let host = value("mysql_host")?;
         let mysql = MysqlConfig {
@@ -76,7 +105,7 @@ impl Storage {
                 .map_err(|_| failure("mysql_port is not a number"))?,
             user: value("mysql_user")?,
             database: value("mysql_database")?,
-            password: secret("mysql")?,
+            password: password("mysql_password", "mysql")?,
             host,
         };
         let objects = S3ObjectStore::new(S3Config {
@@ -84,7 +113,7 @@ impl Storage {
             region: value("s3_region")?,
             bucket: value("s3_bucket")?,
             access_key: value("s3_access_key")?,
-            secret_key: secret("s3")?,
+            secret_key: password("s3_secret_key", "s3")?,
         })?;
         objects.ensure_bucket()?;
         Ok(Self {
@@ -207,6 +236,14 @@ mod tests {
         assert!(require_tls("db.example.com", None));
         assert!(require_tls("db.example.com", Some("on")));
         assert!(!require_tls("db.example.com", Some("off")));
+    }
+
+    #[test]
+    fn env_values_are_read_without_mangling_passwords() {
+        let env = "# MYSQL_USER=no\nMYSQL_USER = sidqi\nMYSQL_PASSWORD='a#b=c'\nMYSQL_HOST=\n";
+        assert_eq!(lookup(env, "mysql_user").as_deref(), Some("sidqi"));
+        assert_eq!(lookup(env, "mysql_password").as_deref(), Some("a#b=c"));
+        assert_eq!(lookup(env, "mysql_host"), None, "empty means unset");
     }
 
     #[test]
