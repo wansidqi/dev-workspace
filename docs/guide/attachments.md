@@ -11,10 +11,10 @@ You can attach files to a project, a task or a subtask at any depth: PDFs, image
 ## Preview and removing
 
 - Click a file to preview it inside Devspace, without leaving the app:
-  - **PDFs** show rendered pages (up to the first 25 pages).
+  - **PDFs** show rendered pages (up to the first 25 pages). You can drag to select text, double-click a word, and copy the selection with `Ctrl+C` or the **Copy** button in the preview header. `Ctrl+A` selects all text in the PDF. Scanned pages without a text layer cannot be selected.
   - **Images** (PNG, JPEG, GIF, WebP, SVG, BMP, TIFF, ICO) show inline.
   - **Markdown** files render with headings, lists, tables and code blocks; you can select text and copy.
-  - **Text and code** files (JSON, YAML, logs, CSV, source files and similar) show as monospaced text.
+  - **Text and code** files (JSON, YAML, logs, CSV, source files and similar) show as monospaced text; you can select text and copy it the same way.
 - Other formats (such as Word, Excel or archives) show a short message that no in-app preview is available for them.
 - **Remove** deletes the stored file. Your original is never touched.
 - Previewing a file downloads it into the local cache the first time. Press **Esc** or click outside the preview to close it. Attachments are kept on the server and are only previewed in the app; they are not opened by another program.

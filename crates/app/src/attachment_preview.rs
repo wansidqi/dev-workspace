@@ -1,6 +1,7 @@
 //! In-app attachment preview: images, PDFs, markdown and plain text are shown
 //! inside a modal without leaving the app or launching an external program.
 
+use std::cell::RefCell;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -10,9 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devspace_core::Attachment;
 use devspace_storage::{ObjectStore, WorkspacePaths};
 use gpui::{
-    div, img, prelude::*, px, relative, AnyElement, App, ClipboardItem, Context, Entity,
-    FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, MouseButton, ScrollDelta,
-    ScrollHandle, ScrollWheelEvent, SharedString, Window,
+    div, img, prelude::*, px, relative, AnyElement, App, Bounds, ClipboardItem, Context,
+    CursorStyle, Entity, FocusHandle, Focusable, HighlightStyle, Image, ImageFormat, KeyDownEvent,
+    MouseButton, Point, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, StyledText,
+    Window,
 };
 
 use crate::external::open_url;
@@ -46,6 +48,7 @@ enum PreviewContent {
     Pdf {
         pages: Vec<Arc<Image>>,
         total_pages: usize,
+        doc: Arc<PdfDoc>,
     },
     Unsupported(String),
     Error(String),
@@ -64,6 +67,246 @@ struct LoadedPreview {
     note: Option<String>,
 }
 
+/// One character of extracted PDF text, with its box normalised to its page
+/// (left, top, width, height in 0..1, top-down). Characters without a visible
+/// box, such as line breaks, still count in the copy text.
+#[derive(Clone, Copy, Debug)]
+struct PdfChar {
+    ch: char,
+    rect: Option<[f32; 4]>,
+}
+
+/// Which global character range belongs to a page.
+struct PdfPageInfo {
+    first: usize,
+    end: usize,
+    has_text: bool,
+}
+
+/// Everything needed to select and copy text from a rendered PDF.
+struct PdfDoc {
+    chars: Vec<PdfChar>,
+    pages: Vec<PdfPageInfo>,
+}
+
+impl PdfDoc {
+    fn text_between(&self, start: usize, end: usize) -> String {
+        let end = end.min(self.chars.len());
+        let start = start.min(end);
+        let mut out = String::new();
+        let slice = &self.chars[start..end];
+        for (ix, item) in slice.iter().enumerate() {
+            match item.ch {
+                '\r' => {
+                    if slice.get(ix + 1).map(|next| next.ch) != Some('\n') {
+                        out.push('\n');
+                    }
+                }
+                '\n' => out.push('\n'),
+                ch if item.rect.is_some() || (!ch.is_control() || ch == '\t') => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// The PDF selection and the page bounds measured on the last frame. Shared
+/// with painting and mouse handlers, which live in separate closures.
+#[derive(Default)]
+struct PdfSelection {
+    doc: Option<Arc<PdfDoc>>,
+    page_bounds: Vec<Option<Bounds<gpui::Pixels>>>,
+    anchor: Option<usize>,
+    head: Option<usize>,
+    dragging: bool,
+}
+
+type PdfSelectionShared = Rc<RefCell<PdfSelection>>;
+
+impl PdfSelection {
+    fn reset(&mut self, doc: Option<Arc<PdfDoc>>, pages: usize) {
+        self.doc = doc;
+        self.page_bounds = vec![None; pages];
+        self.clear_selection();
+    }
+
+    fn clear_selection(&mut self) {
+        self.anchor = None;
+        self.head = None;
+        self.dragging = false;
+    }
+
+    fn selected_range(&self) -> Option<(usize, usize)> {
+        let (anchor, head) = (self.anchor?, self.head?);
+        (anchor != head).then_some(if anchor < head {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        })
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// Starts a selection at the pointer, unless the press landed away from
+    /// any text (which just clears what was selected).
+    fn start(&mut self, at: Point<gpui::Pixels>) {
+        self.clear_selection();
+        if let Some(index) = self.hit(at) {
+            self.anchor = Some(index);
+            self.head = Some(index);
+            self.dragging = true;
+        }
+    }
+
+    /// Moves the selection head while the pointer is held. Returns whether
+    /// the selection changed.
+    fn drag(&mut self, at: Point<gpui::Pixels>) -> bool {
+        let Some(index) = self.hit(at) else {
+            return false;
+        };
+        let changed = self.head != Some(index);
+        self.head = Some(index);
+        changed
+    }
+
+    fn finish(&mut self) {
+        self.dragging = false;
+        if self.anchor == self.head {
+            self.clear_selection();
+        }
+    }
+
+    fn select_all(&mut self) -> bool {
+        let Some(doc) = self.doc.as_ref() else {
+            return false;
+        };
+        if doc.chars.is_empty() {
+            return false;
+        }
+        self.anchor = Some(0);
+        self.head = Some(doc.chars.len());
+        self.dragging = false;
+        true
+    }
+
+    /// Double-click: selects the whitespace-delimited token under the pointer.
+    fn select_word(&mut self, at: Point<gpui::Pixels>) {
+        self.clear_selection();
+        let Some(index) = self.hit(at) else {
+            return;
+        };
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        let is_word = |i: usize| {
+            doc.chars
+                .get(i)
+                .is_some_and(|item| !item.ch.is_whitespace())
+        };
+        let target = if is_word(index) {
+            Some(index)
+        } else if index > 0 && is_word(index - 1) {
+            Some(index - 1)
+        } else {
+            None
+        };
+        let Some(mut start) = target else {
+            return;
+        };
+        let mut end = start + 1;
+        while start > 0 && is_word(start - 1) {
+            start -= 1;
+        }
+        while end < doc.chars.len() && is_word(end) {
+            end += 1;
+        }
+        self.anchor = Some(start);
+        self.head = Some(end);
+    }
+
+    /// Turns a pointer position into a position between two characters in the
+    /// PDF's global character sequence.
+    fn hit(&self, at: Point<gpui::Pixels>) -> Option<usize> {
+        let doc = self.doc.as_ref()?;
+        if doc.chars.is_empty() {
+            return None;
+        }
+        // Pick the nearest page that has text; pages without a text layer
+        // (scans) are skipped so dragging across them still works.
+        let mut chosen: Option<(usize, f32, f32)> = None;
+        for (page_ix, info) in doc.pages.iter().enumerate() {
+            if !info.has_text {
+                continue;
+            }
+            let Some(bounds) = self.page_bounds.get(page_ix).copied().flatten() else {
+                continue;
+            };
+            let dx = (bounds.left().as_f32() - at.x.as_f32())
+                .max(at.x.as_f32() - bounds.right().as_f32())
+                .max(0.0);
+            let dy = (bounds.top().as_f32() - at.y.as_f32())
+                .max(at.y.as_f32() - bounds.bottom().as_f32())
+                .max(0.0);
+            let better = chosen.is_none_or(|(_, best_dy, best_dx)| {
+                dy < best_dy || (dy == best_dy && dx < best_dx)
+            });
+            if better {
+                chosen = Some((page_ix, dy, dx));
+            }
+        }
+        let (page_ix, ..) = chosen?;
+        let bounds = self.page_bounds.get(page_ix).copied().flatten()?;
+        let info = doc.pages.get(page_ix)?;
+        let left = bounds.left().as_f32();
+        let top = bounds.top().as_f32();
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let mut x = at.x.as_f32();
+        let mut y = at.y.as_f32();
+        // Dragging off the top or bottom of a page snaps to its beginning or
+        // end, as in other PDF viewers.
+        if y <= top {
+            y = top;
+            x = left;
+        } else if y >= top + height {
+            y = top + height;
+            x = left + width;
+        } else {
+            x = x.clamp(left, left + width);
+            y = y.clamp(top, top + height);
+        }
+        let mut best: Option<(usize, f32, f32, f32)> = None;
+        for index in info.first..info.end {
+            let Some(rect) = doc.chars.get(index).and_then(|item| item.rect) else {
+                continue;
+            };
+            let cell_left = left + rect[0] * width;
+            let cell_top = top + rect[1] * height;
+            let cell_right = cell_left + rect[2] * width;
+            let cell_bottom = cell_top + rect[3] * height;
+            let dy = (cell_top - y).max(y - cell_bottom).max(0.0);
+            let dx = (cell_left - x).max(x - cell_right).max(0.0);
+            let center_dist = (x - (cell_left + cell_right) * 0.5).abs();
+            let better = best.is_none_or(|(_, best_dy, best_dx, best_center)| {
+                (dy, dx, center_dist) < (best_dy, best_dx, best_center)
+            });
+            if better {
+                best = Some((index, dy, dx, center_dist));
+            }
+        }
+        let (index, ..) = best?;
+        let rect = doc.chars.get(index)?.rect?;
+        let center = left + (rect[0] + rect[2] * 0.5) * width;
+        Some(if x < center { index } else { index + 1 })
+    }
+}
+
 pub struct AttachmentPreview {
     state: Entity<AppState>,
     theme: GlassTheme,
@@ -75,6 +318,8 @@ pub struct AttachmentPreview {
     folds: markdown_view::AlertFolds,
     copied: Option<usize>,
     zoom: f32,
+    pdf_select: PdfSelectionShared,
+    copy_flash: bool,
 }
 
 impl AttachmentPreview {
@@ -90,6 +335,8 @@ impl AttachmentPreview {
             folds: Default::default(),
             copied: None,
             zoom: 1.0,
+            pdf_select: Rc::new(RefCell::new(PdfSelection::default())),
+            copy_flash: false,
         }
     }
 
@@ -101,6 +348,8 @@ impl AttachmentPreview {
         self.select = Default::default();
         self.folds = Default::default();
         self.scroll = ScrollHandle::new();
+        self.pdf_select.borrow_mut().reset(None, 0);
+        self.copy_flash = false;
         self.open = Some(OpenPreview {
             attachment: attachment.clone(),
             path: None,
@@ -123,6 +372,16 @@ impl AttachmentPreview {
                     return;
                 }
                 if let Some(open) = &mut this.open {
+                    match &loaded.content {
+                        PreviewContent::Pdf { pages, doc, .. } => {
+                            this.pdf_select
+                                .borrow_mut()
+                                .reset(Some(doc.clone()), pages.len());
+                        }
+                        _ => {
+                            this.pdf_select.borrow_mut().reset(None, 0);
+                        }
+                    }
                     open.path = loaded.path;
                     open.content = loaded.content;
                     open.note = loaded.note;
@@ -136,7 +395,56 @@ impl AttachmentPreview {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.open = None;
+        self.pdf_select.borrow_mut().reset(None, 0);
         cx.notify();
+    }
+
+    fn selected_pdf_text(&self) -> Option<String> {
+        let state = self.pdf_select.borrow();
+        let (start, end) = state.selected_range()?;
+        let doc = state.doc.as_ref()?;
+        let text = doc.text_between(start, end);
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The text selected in whichever preview is open: PDF text, or the
+    /// rendered selection used by Markdown and plain-text previews.
+    fn selected_copy_text(&self) -> Option<String> {
+        self.selected_pdf_text()
+            .or_else(|| self.select.borrow().selected_text())
+    }
+
+    fn has_copyable_selection(&self) -> bool {
+        self.selected_copy_text().is_some()
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.selected_copy_text() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copy_flash = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copy_flash {
+                    this.copy_flash = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn select_all_pdf(&mut self, cx: &mut Context<Self>) -> bool {
+        let selected = self.pdf_select.borrow_mut().select_all();
+        if selected {
+            cx.notify();
+        }
+        selected
     }
 
     fn zoomable(&self) -> bool {
@@ -186,6 +494,20 @@ impl AttachmentPreview {
             return;
         }
         let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform {
+            match key {
+                "c" if self.has_copyable_selection() => {
+                    self.copy_selection(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "a" if self.select_all_pdf(cx) => {
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.zoomable() && (modifiers.control || modifiers.platform) {
             match key {
                 "=" | "+" | "add" => {
@@ -268,6 +590,18 @@ impl AttachmentPreview {
             )
             .child({
                 let mut actions = div().flex().flex_none().items_center().gap(theme.space_1);
+                if self.has_copyable_selection() {
+                    actions = actions.child(
+                        button(
+                            &theme,
+                            "attachment-preview-copy",
+                            ButtonKind::Ghost,
+                            None,
+                            if self.copy_flash { "Copied" } else { "Copy" },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_selection(cx))),
+                    );
+                }
                 if self.zoomable() {
                     actions = actions
                         .child(
@@ -378,40 +712,126 @@ impl AttachmentPreview {
                 .into_any_element(),
             PreviewContent::Error(message) => empty_message(&theme, message, true),
             PreviewContent::Unsupported(message) => empty_message(&theme, message, false),
-            PreviewContent::Text(text) => div()
-                .id("attachment-preview-scroll")
-                .flex()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .flex_col()
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .items_center()
-                .when_some(note, |el, note| {
-                    el.child(
+            PreviewContent::Text(text) => {
+                self.select.borrow_mut().begin_frame();
+                let select = self.select.clone();
+                let mut lines: Vec<AnyElement> = Vec::new();
+                for line in text.split('\n') {
+                    let shown = if line.is_empty() { " " } else { line };
+                    let index = select.borrow().next_index();
+                    let mut highlights = Vec::new();
+                    if !line.is_empty() {
+                        if let Some(mut range) = select.borrow().range_in(index, shown.len()) {
+                            while !shown.is_char_boundary(range.start) {
+                                range.start -= 1;
+                            }
+                            while !shown.is_char_boundary(range.end) {
+                                range.end -= 1;
+                            }
+                            if range.start < range.end {
+                                highlights.push((
+                                    range,
+                                    HighlightStyle {
+                                        background_color: Some(theme.accent.opacity(0.3)),
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    let styled = StyledText::new(shown.to_string()).with_highlights(highlights);
+                    select.borrow_mut().register(preview_select::Entry {
+                        layout: styled.layout().clone(),
+                        join: "\n",
+                        blank: line.is_empty(),
+                        hits: Vec::new(),
+                    });
+                    lines.push(div().w_full().child(styled).into_any_element());
+                }
+                let (copy_select, all_select, all_me, focus) = (
+                    self.select.clone(),
+                    self.select.clone(),
+                    cx.entity(),
+                    self.focus.clone(),
+                );
+                let (down_select, down_me, down_focus) =
+                    (self.select.clone(), cx.entity(), self.focus.clone());
+                let (move_select, move_me) = (self.select.clone(), cx.entity());
+                let (up_select, up_me) = (self.select.clone(), cx.entity());
+                let (out_select, out_me) = (self.select.clone(), cx.entity());
+                div()
+                    .id("attachment-preview-scroll")
+                    .key_context("NotePreview")
+                    .track_focus(&focus)
+                    .on_action(move |_: &preview_select::PreviewCopy, _, cx| {
+                        if let Some(text) = copy_select.borrow().selected_text() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    })
+                    .on_action(move |_: &preview_select::PreviewSelectAll, _, cx| {
+                        all_select.borrow_mut().select_all();
+                        all_me.update(cx, |_, cx| cx.notify());
+                    })
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                        window.focus(&down_focus, cx);
+                        if event.click_count == 1 {
+                            down_select.borrow_mut().start(event.position);
+                        }
+                        down_me.update(cx, |_, cx| cx.notify());
+                    })
+                    .on_mouse_move(move |event, _, cx| {
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            return;
+                        }
+                        let changed = {
+                            let mut state = move_select.borrow_mut();
+                            state.is_dragging() && state.drag(event.position)
+                        };
+                        if changed {
+                            move_me.update(cx, |_, cx| cx.notify());
+                        }
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                        up_select.borrow_mut().finish();
+                        up_me.update(cx, |_, cx| cx.notify());
+                    })
+                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                        out_select.borrow_mut().finish();
+                        out_me.update(cx, |_, cx| cx.notify());
+                    })
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .items_center()
+                    .when_some(note, |el, note| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .max_w(px(900.0))
+                                .px(theme.space_5)
+                                .pt(theme.space_4)
+                                .child(notice(&theme, SharedString::from(note), false)),
+                        )
+                    })
+                    .child(
                         div()
+                            .flex()
+                            .flex_col()
                             .w_full()
                             .max_w(px(900.0))
-                            .px(theme.space_5)
-                            .pt(theme.space_4)
-                            .child(notice(&theme, SharedString::from(note), false)),
+                            .p(theme.space_5)
+                            .t_code()
+                            .text_color(theme.text_primary)
+                            .line_height(relative(1.55))
+                            .whitespace_normal()
+                            .child(div().flex().flex_col().w_full().children(lines)),
                     )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .max_w(px(900.0))
-                        .p(theme.space_5)
-                        .t_code()
-                        .text_color(theme.text_primary)
-                        .line_height(relative(1.55))
-                        .whitespace_normal()
-                        .child(SharedString::from(text.clone())),
-                )
-                .into_any_element(),
+                    .into_any_element()
+            }
             PreviewContent::Image {
                 image,
                 natural_width,
@@ -455,12 +875,25 @@ impl AttachmentPreview {
                     )
                     .into_any_element()
             }
-            PreviewContent::Pdf { pages, total_pages } => {
+            PreviewContent::Pdf {
+                pages,
+                total_pages,
+                doc,
+            } => {
                 let images = pages.clone();
                 let total = *total_pages;
+                let doc = doc.clone();
+                let pdf_select = self.pdf_select.clone();
+                let focus = self.focus.clone();
+                let me = cx.entity();
+                let (down_select, down_me) = (pdf_select.clone(), me.clone());
+                let (move_select, move_me) = (pdf_select.clone(), me.clone());
+                let (up_select, up_me) = (pdf_select.clone(), me.clone());
+                let (out_select, out_me) = (pdf_select.clone(), me);
                 let fit = (content_width - 32.0).max(240.0);
                 let page_width = (fit * zoom).max(120.0);
                 let inner_width = content_width.max(page_width + 32.0);
+                let highlight = theme.accent.opacity(0.28);
                 let mut list = div()
                     .flex()
                     .flex_col()
@@ -471,13 +904,70 @@ impl AttachmentPreview {
                     .py(theme.space_4)
                     .w(px(inner_width))
                     .min_h_full()
-                    .on_scroll_wheel(cx.listener(Self::on_scroll_wheel));
+                    .cursor(CursorStyle::IBeam)
+                    .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                        window.focus(&focus, cx);
+                        {
+                            let mut state = down_select.borrow_mut();
+                            if event.click_count >= 2 {
+                                state.select_word(event.position);
+                            } else {
+                                state.start(event.position);
+                            }
+                        }
+                        down_me.update(cx, |_, cx| cx.notify());
+                    })
+                    .on_mouse_move(move |event, _, cx| {
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            return;
+                        }
+                        let changed = {
+                            let mut state = move_select.borrow_mut();
+                            state.is_dragging() && state.drag(event.position)
+                        };
+                        if changed {
+                            move_me.update(cx, |_, cx| cx.notify());
+                        }
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                        up_select.borrow_mut().finish();
+                        up_me.update(cx, |_, cx| cx.notify());
+                    })
+                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                        out_select.borrow_mut().finish();
+                        out_me.update(cx, |_, cx| cx.notify());
+                    });
                 if note.is_some() {
                     if let Some(note) = note.clone() {
                         list = list.child(notice(&theme, SharedString::from(note), false));
                     }
                 }
                 for (index, image) in images.into_iter().enumerate() {
+                    let (prep_select, paint_select) = (pdf_select.clone(), pdf_select.clone());
+                    let paint_doc = doc.clone();
+                    let overlay = gpui::canvas(
+                        move |bounds, _window, _cx| {
+                            let mut state = prep_select.borrow_mut();
+                            if state.page_bounds.len() <= index {
+                                state.page_bounds.resize(index + 1, None);
+                            }
+                            state.page_bounds[index] = Some(bounds);
+                        },
+                        move |bounds, (), window, _cx| {
+                            let state = paint_select.borrow();
+                            let Some(range) = state.selected_range() else {
+                                return;
+                            };
+                            paint_pdf_selection(
+                                window, bounds, &paint_doc, index, range, highlight,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full();
                     list = list.child(
                         div()
                             .flex()
@@ -485,11 +975,17 @@ impl AttachmentPreview {
                             .items_center()
                             .gap(theme.space_2)
                             .child(
-                                img(image)
+                                div()
+                                    .relative()
                                     .w(px(page_width))
-                                    .rounded(theme.radius_md)
-                                    .border_1()
-                                    .border_color(theme.border_subtle),
+                                    .child(
+                                        img(image)
+                                            .w(px(page_width))
+                                            .rounded(theme.radius_md)
+                                            .border_1()
+                                            .border_color(theme.border_subtle),
+                                    )
+                                    .child(overlay),
                             )
                             .child(
                                 div()
@@ -580,6 +1076,75 @@ impl AttachmentPreview {
                     .into_any_element()
             }
         }
+    }
+}
+
+/// Paints the highlighted boxes of the selected characters of one page.
+fn paint_pdf_selection(
+    window: &mut Window,
+    bounds: Bounds<gpui::Pixels>,
+    doc: &PdfDoc,
+    page_ix: usize,
+    range: (usize, usize),
+    color: gpui::Hsla,
+) {
+    let Some(info) = doc.pages.get(page_ix) else {
+        return;
+    };
+    let from = range.0.max(info.first);
+    let to = range.1.min(info.end);
+    if from >= to {
+        return;
+    }
+    let left = bounds.left().as_f32();
+    let top = bounds.top().as_f32();
+    let width = bounds.size.width.as_f32();
+    let height = bounds.size.height.as_f32();
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    // Join touching characters on the same line into one quad, so selecting
+    // a whole page paints a handful of bars rather than thousands of boxes.
+    let mut current: Option<(f32, f32, f32, f32)> = None;
+    let paint = |window: &mut Window, rect: (f32, f32, f32, f32)| {
+        let quad = Bounds::new(
+            gpui::point(px(left + rect.0), px(top + rect.1)),
+            gpui::size(px(rect.2), px(rect.3)),
+        );
+        window.paint_quad(gpui::fill(quad, color));
+    };
+    for index in from..to {
+        let Some(rect) = doc.chars.get(index).and_then(|item| item.rect) else {
+            continue;
+        };
+        let x = rect[0] * width;
+        let y = rect[1] * height;
+        let w = rect[2] * width;
+        let h = rect[3] * height;
+        if let Some((cx, cy, cw, ch)) = current {
+            let same_line = (y - cy).abs() <= ch.min(h).max(1.0) * 0.4;
+            let touching = x <= cx + cw + 1.0 && x + w >= cx - 1.0;
+            if same_line && touching {
+                let merged_left = cx.min(x);
+                let merged_top = cy.min(y);
+                let merged_right = (cx + cw).max(x + w);
+                let merged_bottom = (cy + ch).max(y + h);
+                current = Some((
+                    merged_left,
+                    merged_top,
+                    merged_right - merged_left,
+                    merged_bottom - merged_top,
+                ));
+                continue;
+            }
+        }
+        if let Some(prev) = current {
+            paint(window, prev);
+        }
+        current = Some((x, y, w, h));
+    }
+    if let Some(prev) = current {
+        paint(window, prev);
     }
 }
 
@@ -986,11 +1551,24 @@ fn load_pdf(paths: &WorkspacePaths, path: &Path, size: u64) -> LoadedPreview {
     };
     match render_pdf_async(&library, path) {
         Ok(rendered) => {
-            let pages: Vec<Arc<Image>> = rendered
-                .pages
-                .into_iter()
-                .map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)))
-                .collect();
+            let mut pages = Vec::with_capacity(rendered.pages.len());
+            let mut chars = Vec::new();
+            let mut page_infos = Vec::with_capacity(rendered.pages.len());
+            for page in rendered.pages {
+                let first = chars.len();
+                chars.extend(page.chars);
+                let end = chars.len();
+                page_infos.push(PdfPageInfo {
+                    first,
+                    end,
+                    has_text: chars[first..end].iter().any(|item| item.rect.is_some()),
+                });
+                pages.push(Arc::new(Image::from_bytes(ImageFormat::Png, page.png)));
+            }
+            let doc = Arc::new(PdfDoc {
+                chars,
+                pages: page_infos,
+            });
             let note = (rendered.total_pages > pages.len()).then(|| {
                 format!(
                     "Showing the first {} of {} pages of this PDF ({}).",
@@ -1004,6 +1582,7 @@ fn load_pdf(paths: &WorkspacePaths, path: &Path, size: u64) -> LoadedPreview {
                 content: PreviewContent::Pdf {
                     pages,
                     total_pages: rendered.total_pages,
+                    doc,
                 },
                 note,
             }
@@ -1016,8 +1595,13 @@ fn load_pdf(paths: &WorkspacePaths, path: &Path, size: u64) -> LoadedPreview {
     }
 }
 
+struct PdfRenderedPage {
+    png: Vec<u8>,
+    chars: Vec<PdfChar>,
+}
+
 struct PdfRendered {
-    pages: Vec<Vec<u8>>,
+    pages: Vec<PdfRenderedPage>,
     total_pages: usize,
 }
 
@@ -1099,6 +1683,53 @@ fn render_pdf(
         .set_maximum_height(PDF_PAGE_MAX_HEIGHT);
     let mut pages = Vec::new();
     for page in document.pages().iter().take(max_pages) {
+        // Read each character's box before rendering the bitmap: the text
+        // layer and the raster image share the same page coordinates.
+        let page_width = page.width().value.max(1.0);
+        let page_height = page.height().value.max(1.0);
+        let chars = match page.text() {
+            Ok(text) => text
+                .chars()
+                .iter()
+                .filter_map(|item| {
+                    let ch = item.unicode_char()?;
+                    // The loose box gives the character's full horizontal
+                    // cell (including spaces); the tight box is trimmed to
+                    // the glyph and gives a sensible line height.
+                    let loose = item.loose_bounds().ok();
+                    let tight = item.tight_bounds().ok();
+                    let rect = loose.and_then(|loose| {
+                        let loose_width = loose.width().value;
+                        let loose_height = loose.height().value;
+                        if loose_width <= 0.0 || loose_height <= 0.0 {
+                            return None;
+                        }
+                        let (top, bottom) = match tight
+                            .filter(|tight| tight.width().value > 0.0 && tight.height().value > 0.0)
+                        {
+                            Some(tight) => {
+                                let expand = tight.height().value * 0.18;
+                                (tight.top().value + expand, tight.bottom().value - expand)
+                            }
+                            None => {
+                                let center = loose.bottom().value + loose_height * 0.5;
+                                let half = loose_height * 0.33;
+                                (center + half, center - half)
+                            }
+                        };
+                        let x = (loose.left().value / page_width).clamp(0.0, 1.0);
+                        let w = (loose_width / page_width).clamp(0.0, 1.0 - x);
+                        let y_top = 1.0 - top / page_height;
+                        let y_bottom = 1.0 - bottom / page_height;
+                        let y = y_top.min(y_bottom).clamp(0.0, 1.0);
+                        let h = (y_bottom - y_top).abs().clamp(0.0, 1.0 - y);
+                        (w > 0.0 && h > 0.0).then_some([x, y, w, h])
+                    });
+                    Some(PdfChar { ch, rect })
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
         let bitmap = page
             .render_with_config(&config)
             .map_err(|error| format!("Couldn't render a PDF page: {error}"))?;
@@ -1109,7 +1740,10 @@ fn render_pdf(
         image
             .write_to(&mut cursor, image::ImageFormat::Png)
             .map_err(|error| format!("Couldn't encode a PDF page: {error}"))?;
-        pages.push(cursor.into_inner());
+        pages.push(PdfRenderedPage {
+            png: cursor.into_inner(),
+            chars,
+        });
     }
     Ok(PdfRendered { pages, total_pages })
 }
@@ -1187,7 +1821,7 @@ mod tests {
         let rendered = render_pdf_async(&library, &path).unwrap();
         assert_eq!(rendered.total_pages, 1);
         assert_eq!(rendered.pages.len(), 1);
-        assert!(rendered.pages[0].starts_with(b"\x89PNG"));
+        assert!(rendered.pages[0].png.starts_with(b"\x89PNG"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1229,6 +1863,86 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn sample_pdf_doc() -> Arc<PdfDoc> {
+        Arc::new(PdfDoc {
+            chars: vec![
+                PdfChar {
+                    ch: 'H',
+                    rect: Some([0.1, 0.1, 0.1, 0.1]),
+                },
+                PdfChar {
+                    ch: 'i',
+                    rect: Some([0.2, 0.1, 0.1, 0.1]),
+                },
+                PdfChar {
+                    ch: '\r',
+                    rect: None,
+                },
+                PdfChar {
+                    ch: '\n',
+                    rect: None,
+                },
+                PdfChar {
+                    ch: 'B',
+                    rect: Some([0.1, 0.4, 0.1, 0.1]),
+                },
+                PdfChar {
+                    ch: 'y',
+                    rect: Some([0.2, 0.4, 0.1, 0.1]),
+                },
+                PdfChar {
+                    ch: 'e',
+                    rect: Some([0.3, 0.4, 0.1, 0.1]),
+                },
+            ],
+            pages: vec![PdfPageInfo {
+                first: 0,
+                end: 7,
+                has_text: true,
+            }],
+        })
+    }
+
+    #[test]
+    fn copies_pdf_text_with_single_line_breaks() {
+        let doc = sample_pdf_doc();
+        assert_eq!(doc.text_between(0, 7), "Hi\nBye");
+        assert_eq!(doc.text_between(0, 2), "Hi");
+        assert_eq!(doc.text_between(0, 5), "Hi\nB");
+        assert_eq!(doc.text_between(4, 4), "");
+    }
+
+    #[test]
+    fn pdf_selection_hits_characters_and_selects_words() {
+        let mut selection = PdfSelection::default();
+        selection.reset(Some(sample_pdf_doc()), 1);
+        selection.page_bounds[0] = Some(Bounds::new(
+            gpui::point(px(0.0), px(0.0)),
+            gpui::size(px(100.0), px(100.0)),
+        ));
+        // Left and right halves of 'H' give the boundaries before and after it.
+        assert_eq!(selection.hit(gpui::point(px(12.0), px(15.0))), Some(0));
+        assert_eq!(selection.hit(gpui::point(px(18.0), px(15.0))), Some(1));
+        selection.start(gpui::point(px(12.0), px(15.0)));
+        assert!(selection.is_dragging());
+        assert!(selection.drag(gpui::point(px(38.0), px(45.0))));
+        selection.finish();
+        let (start, end) = selection.selected_range().expect("drag selected text");
+        let doc = sample_pdf_doc();
+        assert_eq!(doc.text_between(start, end), "Hi\nBye");
+
+        // A plain click clears the selection.
+        selection.start(gpui::point(px(12.0), px(15.0)));
+        selection.finish();
+        assert!(selection.selected_range().is_none());
+
+        // Double-click selects the whitespace-delimited word.
+        selection.select_word(gpui::point(px(24.0), px(45.0)));
+        assert_eq!(selection.selected_range(), Some((4, 7)));
+        assert!(selection.select_all());
+        assert_eq!(selection.selected_range(), Some((0, 7)));
     }
 
     #[test]
