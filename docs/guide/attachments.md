@@ -18,7 +18,7 @@ You can attach files to a project, a task or a subtask at any depth: PDFs, image
 - Other formats (such as Word, Excel or archives) show a short message that no in-app preview is available for them.
 - **Remove** deletes the stored file. Your original is never touched.
 - Previewing a file downloads it into the local cache the first time. Press **Esc** or click outside the preview to close it. Attachments are kept on the server and are only previewed in the app; they are not opened by another program.
-- PDFs and images are centered in the preview. Use the **−** and **+** buttons in the preview header (or `Ctrl+-`, `Ctrl+=`, `Ctrl+0`) to zoom out, in, or back to 100%. Zoomed content and multi-page PDFs scroll in both directions.
+- The preview fills almost the whole window. PDFs and images are centered; use the **−** and **+** buttons in the preview header, `Ctrl` + mouse wheel, or `Ctrl+-` / `Ctrl+=` / `Ctrl+0` to zoom out, in, or back to 100%. Zoomed content and multi-page PDFs scroll with the mouse wheel (or trackpad) in both directions.
 
 Files that could run code (programs, scripts, installers, shortcuts and files with no extension) are never launched. They are only previewed as text when possible, because an attachment is untrusted.
 

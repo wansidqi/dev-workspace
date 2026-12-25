@@ -11,8 +11,8 @@ use devspace_core::Attachment;
 use devspace_storage::{ObjectStore, WorkspacePaths};
 use gpui::{
     div, img, prelude::*, px, relative, AnyElement, App, ClipboardItem, Context, Entity,
-    FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, MouseButton, ScrollHandle,
-    SharedString, Window,
+    FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, MouseButton, ScrollDelta,
+    ScrollHandle, ScrollWheelEvent, SharedString, Window,
 };
 
 use crate::external::open_url;
@@ -27,8 +27,8 @@ const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PDF_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PDF_PAGES: usize = 25;
-const PDF_PAGE_WIDTH: i32 = 900;
-const PDF_PAGE_MAX_HEIGHT: i32 = 1500;
+const PDF_PAGE_WIDTH: i32 = 1400;
+const PDF_PAGE_MAX_HEIGHT: i32 = 2000;
 const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 3.0;
 const ZOOM_STEP: f32 = 0.25;
@@ -153,6 +153,29 @@ impl AttachmentPreview {
 
     fn zoom_by(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.set_zoom(self.zoom + delta, cx);
+    }
+
+    /// Ctrl/Cmd + mouse wheel zooms PDFs and images. The handler sits on the
+    /// scroll content so it runs before the scroll container's own wheel
+    /// handler; stopping propagation keeps the page from scrolling while
+    /// zooming. Without Ctrl the event bubbles and scrolls normally.
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.zoomable() || !(event.modifiers.control || event.modifiers.platform) {
+            return;
+        }
+        let delta: f32 = match event.delta {
+            ScrollDelta::Pixels(pixels) => pixels.y.into(),
+            ScrollDelta::Lines(lines) => lines.y * 20.0,
+        };
+        if delta != 0.0 {
+            self.zoom_by(if delta > 0.0 { ZOOM_STEP } else { -ZOOM_STEP }, cx);
+        }
+        cx.stop_propagation();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -395,12 +418,13 @@ impl AttachmentPreview {
             } => {
                 let image = image.clone();
                 let natural = natural_width.map(|width| width as f32).unwrap_or(860.0);
-                let fit = natural.min((content_width - 32.0).max(240.0)).min(860.0);
+                let fit = natural.min((content_width - 32.0).max(240.0));
                 let display_width = (fit * zoom).max(64.0);
                 let inner_width = content_width.max(display_width + 32.0);
                 div()
                     .id("attachment-preview-scroll")
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
@@ -410,11 +434,14 @@ impl AttachmentPreview {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_none()
                             .items_center()
                             .gap(theme.space_3)
                             .px(theme.space_4)
                             .py(theme.space_4)
                             .w(px(inner_width))
+                            .min_h_full()
+                            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
                             .when_some(note, |el, note| {
                                 el.child(notice(&theme, SharedString::from(note), false))
                             })
@@ -431,17 +458,20 @@ impl AttachmentPreview {
             PreviewContent::Pdf { pages, total_pages } => {
                 let images = pages.clone();
                 let total = *total_pages;
-                let fit = (content_width - 32.0).clamp(240.0, 860.0);
+                let fit = (content_width - 32.0).max(240.0);
                 let page_width = (fit * zoom).max(120.0);
                 let inner_width = content_width.max(page_width + 32.0);
                 let mut list = div()
                     .flex()
                     .flex_col()
+                    .flex_none()
                     .items_center()
                     .gap(theme.space_4)
                     .px(theme.space_4)
                     .py(theme.space_4)
-                    .w(px(inner_width));
+                    .w(px(inner_width))
+                    .min_h_full()
+                    .on_scroll_wheel(cx.listener(Self::on_scroll_wheel));
                 if note.is_some() {
                     if let Some(note) = note.clone() {
                         list = list.child(notice(&theme, SharedString::from(note), false));
@@ -473,6 +503,7 @@ impl AttachmentPreview {
                 div()
                     .id("attachment-preview-scroll")
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
@@ -600,8 +631,8 @@ impl Render for AttachmentPreview {
         let viewport = window.viewport_size();
         let viewport_width: f32 = viewport.width.into();
         let viewport_height: f32 = viewport.height.into();
-        let panel_width = (viewport_width - 48.0).clamp(320.0, 980.0);
-        let panel_height = (viewport_height - 48.0).clamp(240.0, 640.0);
+        let panel_width = (viewport_width - 24.0).clamp(320.0, viewport_width.max(320.0));
+        let panel_height = (viewport_height - 24.0).clamp(240.0, viewport_height.max(240.0));
         let header = self.header(open, cx);
         let body = self.body(panel_width, cx);
 
@@ -633,7 +664,7 @@ impl Render for AttachmentPreview {
             .flex_col()
             .items_center()
             .justify_center()
-            .p(theme.space_5)
+            .p(px(12.0))
             .bg(theme.scrim)
             .occlude()
             .key_context("AttachmentPreview")
