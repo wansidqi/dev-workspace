@@ -251,8 +251,37 @@ pub fn new_id() -> i64 {
     candidate.max(previous + 1)
 }
 
-/// A new object key under a project, unique even across machines.
-pub fn object_key(project: devspace_core::ProjectId, folder: &str, name: &str) -> String {
+/// A lowercase, filesystem-safe folder name for a project, used in object
+/// keys so files are easy to find in the bucket instead of under a number.
+/// Returns `project` when the name has no ASCII letters or digits.
+pub fn project_slug(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    let mut separator = false;
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            separator = false;
+        } else if !slug.is_empty() && !separator {
+            slug.push('-');
+            separator = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug.truncate(48);
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("project");
+    }
+    slug
+}
+
+/// A new object key under a project folder named after the project, unique
+/// even across machines.
+pub fn object_key(project_name: &str, folder: &str, name: &str) -> String {
     let safe: String = name
         .chars()
         .map(|c| {
@@ -265,7 +294,11 @@ pub fn object_key(project: devspace_core::ProjectId, folder: &str, name: &str) -
         .collect();
     // Keep the end, where the extension is.
     let tail = &safe[safe.len().saturating_sub(100)..];
-    format!("projects/{}/{folder}/{}-{tail}", project.0, new_id())
+    format!(
+        "{}/{folder}/{}-{tail}",
+        project_slug(project_name),
+        new_id()
+    )
 }
 
 /// A migrated database of its own for one test, dropped with the connection.
@@ -339,9 +372,12 @@ mod tests {
     fn ids_only_increase_and_keys_are_safe() {
         let ids: Vec<i64> = (0..1000).map(|_| new_id()).collect();
         assert!(ids.windows(2).all(|w| w[0] < w[1]));
-        let key = object_key(devspace_core::ProjectId(3), "attachments", "../a b?é.pdf");
-        assert!(key.starts_with("projects/3/attachments/"));
+        let key = object_key("Abenson", "attachments", "../a b?é.pdf");
+        assert!(key.starts_with("abenson/attachments/"));
         assert!(key.ends_with(".._a_b__.pdf"), "{key}");
-        assert_eq!(key.matches('/').count(), 3);
+        assert_eq!(key.matches('/').count(), 2);
+        assert_eq!(project_slug("  Finance & Ops!  "), "finance-ops");
+        assert_eq!(project_slug("---"), "project");
+        assert_eq!(project_slug(&"A".repeat(80)).len(), 48);
     }
 }

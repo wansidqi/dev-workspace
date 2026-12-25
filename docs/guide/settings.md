@@ -29,7 +29,7 @@ Google sign-in uses an OAuth **Desktop app** client. Enter its client id and sec
 Your data is kept on servers you run:
 
 - **MySQL 8** holds projects, tasks, links, credentials (encrypted) and the timesheet.
-- **Object storage** holds note bodies and attached files. MySQL keeps only each object's key and size, never the file bytes.
+- **Object storage** holds note bodies and attached files. MySQL keeps only each object's key and size, never the file bytes. Inside the bucket, objects are grouped by project name, for example `abenson/notes/...` and `abenson/attachments/...`.
 
 Both must be running when you start the app, or it will not open.
 

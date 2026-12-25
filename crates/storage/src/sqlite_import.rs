@@ -1,6 +1,7 @@
 //! One-time copy of a SQLite workspace (`app.db` plus files) into MySQL and
 //! object storage. The SQLite database and files are only read.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -171,6 +172,10 @@ fn copy_all(
         "SELECT id, name, description, archived, created_at, updated_at FROM projects",
         r,
     )?;
+    let project_names: HashMap<i64, String> = rows(old, "SELECT id, name FROM projects")?
+        .into_iter()
+        .map(|row| (integer(&row[0]), text(&row[1])))
+        .collect();
     copy(
         old,
         new,
@@ -221,7 +226,11 @@ fn copy_all(
             r.skipped.push(format!("note \"{title}\": file missing"));
             continue;
         };
-        let key = object_key(project, "notes", &text(&row[5]));
+        let project_name = project_names
+            .get(&project.0)
+            .map(String::as_str)
+            .unwrap_or("project");
+        let key = object_key(project_name, "notes", &text(&row[5]));
         let size = upload(objects, &key, &path)?;
         let mut values: Vec<mysql::Value> = row.into_iter().map(value).collect();
         values[5] = key.into();
@@ -251,7 +260,11 @@ fn copy_all(
                 .push(format!("attachment \"{name}\": file missing"));
             continue;
         };
-        let key = object_key(project, "attachments", &name);
+        let project_name = project_names
+            .get(&project.0)
+            .map(String::as_str)
+            .unwrap_or("project");
+        let key = object_key(project_name, "attachments", &name);
         let size = upload(objects, &key, &path)?;
         new.execute(
             "INSERT INTO attachments (id, project_id, task_id, name, object_key, size_bytes, created_at, user_id)

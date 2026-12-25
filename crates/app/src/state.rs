@@ -346,7 +346,13 @@ impl AppState {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .ok_or("File has no name")?;
-        let key = object_key(project, "attachments", &sanitize_file_name(&name));
+        let project_name = self
+            .projects
+            .iter()
+            .find(|p| p.id == project)
+            .map(|p| p.name.clone())
+            .ok_or("Project not found")?;
+        let key = object_key(&project_name, "attachments", &sanitize_file_name(&name));
         let mut attachment =
             Attachment::new(AttachmentId(new_id()), project, name, key, false, now())
                 .map_err(|e| e.to_string())?;
@@ -602,8 +608,14 @@ impl AppState {
                 return None;
             }
         }
+        let project_name = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)?
+            .name
+            .clone();
         let id = NoteId(new_id());
-        let key = object_key(project_id, "notes", "note.md");
+        let key = object_key(&project_name, "notes", "note.md");
         let mut note = Note::new(id, project_id, kind, title, &key, now()).ok()?;
         note.task_id = task;
         self.objects.put(&key, &mut std::io::empty(), 0).ok()?;

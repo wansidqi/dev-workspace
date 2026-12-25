@@ -138,7 +138,7 @@ fn main() -> anyhow::Result<()> {
                 random.phrase(),
                 random.below(9000) + 1000,
             );
-            let key = object_key(project, "notes", "note.md");
+            let key = object_key(name, "notes", "note.md");
             upload(&key, &body)?;
             let kind = [
                 NoteKind::Note,
@@ -157,7 +157,7 @@ fn main() -> anyhow::Result<()> {
 
         for file in ["spec.txt", "release-notes.txt"] {
             let text = format!("Demo file for {name}: {}\n", random.phrase());
-            let key = object_key(project, "attachments", file);
+            let key = object_key(name, "attachments", file);
             upload(&key, &text)?;
             let attachment =
                 Attachment::new(AttachmentId(new_id()), project, file, key, false, now)?;
