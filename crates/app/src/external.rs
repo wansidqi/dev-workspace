@@ -35,31 +35,62 @@ fn open(path: &Path) -> Result<(), String> {
 
 fn open_target(target: &OsStr) -> Result<(), String> {
     #[cfg(windows)]
-    let mut command = {
-        // explorer.exe opens a document with its default handler and, unlike
-        // `cmd /c start`, does not interpret shell metacharacters in the path.
-        let mut c = Command::new("explorer");
-        c.arg(target);
-        c
-    };
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show: i32,
+            ) -> isize;
+        }
+
+        fn wide(text: &OsStr) -> Vec<u16> {
+            text.encode_wide().chain(std::iter::once(0)).collect()
+        }
+
+        let operation = wide(OsStr::new("open"));
+        let file = wide(target);
+        // SAFETY: both strings are NUL-terminated UTF-16 buffers that stay
+        // alive for the call, and the optional arguments are null.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        // ShellExecuteW returns a value greater than 32 on success.
+        if result > 32 {
+            Ok(())
+        } else {
+            Err(format!("Couldn't open it: error {}", result))
+        }
+    }
     #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut c = Command::new("open");
-        c.arg(target);
-        c
-    };
+    {
+        Command::new("open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't open it: {e}"))
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut c = Command::new("xdg-open");
-        c.arg(target);
-        c
-    };
-    // explorer.exe reports exit code 1 even when it succeeded, so only a
-    // failure to start the process counts as an error.
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Couldn't open it: {e}"))
+    {
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't open it: {e}"))
+    }
 }
 
 /// Shows `path` selected in the file manager.
