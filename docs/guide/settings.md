@@ -29,14 +29,14 @@ Google sign-in uses an OAuth **Desktop app** client. Enter its client id and sec
 Your data is kept on servers you run:
 
 - **MySQL 8** holds projects, tasks, links, credentials (encrypted) and the timesheet.
-- **Object storage** (S3-compatible) holds note bodies and attached files.
+- **Object storage** holds note bodies and attached files. MySQL keeps only each object's key and size, never the file bytes.
 
 Both must be running when you start the app, or it will not open.
 
 Settings → Data shows the local data folder, with a **Show in folder** button. Inside it:
 
-- `storage.txt`: the server addresses and user names, as `key=value` lines. Edit it and restart the app to use other servers. A MySQL server that is not on this computer must use TLS with a certificate this computer trusts. If the connection is already encrypted by a VPN such as Tailscale, you can add `mysql_tls=off`. Never do that over the open internet or a shared network. Passwords are not in this file: unless `.env` gives them, they are read from your system keychain (service `devspace`, accounts `mysql` and `s3`). Google OAuth values may also be set here as `google_client_id` and `google_client_secret`. There is no screen for these server settings yet.
-- `.env`: optional. Values here override `storage.txt` and the keychain, using names such as `MYSQL_HOST`, `MYSQL_USER` and `MYSQL_PASSWORD`. Blank lines are ignored. A password written here is stored as plain text, so the keychain is safer.
+- `storage.txt`: the server addresses and user names, as `key=value` lines. Edit it and restart the app to use other servers. A MySQL server that is not on this computer must use TLS with a certificate this computer trusts. If the connection is already encrypted by a VPN such as Tailscale, you can add `mysql_tls=off`. Never do that over the open internet or a shared network. Passwords are not in this file: unless `.env` gives them, they are read from your system keychain (service `devspace`, accounts `mysql`, `s3` and `s3_api_key`). Google OAuth values may also be set here as `google_client_id` and `google_client_secret`. There is no screen for these server settings yet.
+- `.env`: optional. Values here override `storage.txt` and the keychain, using names such as `MYSQL_HOST`, `MYSQL_USER`, `MYSQL_PASSWORD`, `S3_ENDPOINT`, `S3_BUCKET` and `S3_API_KEY`. Blank lines are ignored. A password written here is stored as plain text, so the keychain is safer. When `s3_api_key` (or `S3_API_KEY`) is set, the app uses the HTTP object storage API with bucket `s3_bucket`; otherwise it uses the S3-compatible server configured by `s3_access_key` and the `s3` keychain secret. Normally the API is on `s3_endpoint`; when the read host and API are different, add `s3_api_endpoint` for uploads and deletes. Reads go to `s3_endpoint` at `/<bucket>/<key>` when it differs from `s3_api_endpoint`.
 - `machine-id`: identifies this computer.
 - `settings.txt`: the settings on this page, including the Google account remembered on this computer (`google_sub`). Clearing that value or clicking **Sign out** asks you to sign in again.
 - `cache/`: copies of attachments you opened.

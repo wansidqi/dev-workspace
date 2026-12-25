@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use crate::db::{Connection, MysqlConfig};
-use crate::{ObjectStore, S3Config, S3ObjectStore, StorageError};
+use crate::{ApiConfig, ApiObjectStore, ObjectStore, S3Config, S3ObjectStore, StorageError};
 
 const SETTINGS_FILE: &str = "storage.txt";
 const MACHINE_FILE: &str = "machine-id";
@@ -145,18 +145,38 @@ impl Storage {
             password: password("mysql_password", "mysql")?,
             host,
         };
-        let objects = S3ObjectStore::new(S3Config {
-            endpoint: value("s3_endpoint")?,
-            region: value("s3_region")?,
-            bucket: value("s3_bucket")?,
-            access_key: value("s3_access_key")?,
-            secret_key: password("s3_secret_key", "s3")?,
-        })?;
-        objects.ensure_bucket()?;
         let env_setting = |key: &str, env_key: &str| {
             lookup(&env, key)
                 .or_else(|| std::env::var(env_key).ok().filter(|v| !v.trim().is_empty()))
                 .or_else(|| lookup(&text, key))
+        };
+        let api_key = env_setting("s3_api_key", "S3_API_KEY")
+            .map(Zeroizing::new)
+            .or_else(|| optional_secret("s3_api_key"));
+        let objects: Arc<dyn ObjectStore> = if let Some(api_key) = api_key {
+            let endpoint = value("s3_endpoint")?;
+            let api_endpoint = lookup(&env, "s3_api_endpoint")
+                .or_else(|| lookup(&text, "s3_api_endpoint"))
+                .unwrap_or_else(|| endpoint.clone());
+            let read_endpoint = (api_endpoint != endpoint).then(|| endpoint.clone());
+            let store = ApiObjectStore::new(ApiConfig {
+                endpoint: api_endpoint,
+                read_endpoint,
+                bucket: value("s3_bucket")?,
+                api_key,
+            })?;
+            store.ensure_bucket()?;
+            Arc::new(store)
+        } else {
+            let store = S3ObjectStore::new(S3Config {
+                endpoint: value("s3_endpoint")?,
+                region: value("s3_region")?,
+                bucket: value("s3_bucket")?,
+                access_key: value("s3_access_key")?,
+                secret_key: password("s3_secret_key", "s3")?,
+            })?;
+            store.ensure_bucket()?;
+            Arc::new(store)
         };
         let client_id = env_setting("google_client_id", "GOOGLE_CLIENT_ID").or_else(|| {
             optional_secret("google_client_id").map(|secret| secret.as_str().to_owned())
@@ -173,7 +193,7 @@ impl Storage {
         };
         Ok(Self {
             mysql,
-            objects: Arc::new(objects),
+            objects,
             machine_id: machine_id(root)?,
             google,
         })

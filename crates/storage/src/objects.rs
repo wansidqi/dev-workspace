@@ -52,6 +52,198 @@ pub struct S3Config {
     pub secret_key: Zeroizing<String>,
 }
 
+/// Settings of the HTTP object storage API (one bucket, static API key).
+pub struct ApiConfig {
+    /// Base URL of the API, for example `http://127.0.0.1:3001`.
+    pub endpoint: String,
+    /// Optional base URL of a public read host, for example
+    /// `https://s3.sidqi.me`. When set, reads use `/<bucket>/<key>` there and
+    /// only uploads, deletes and bucket checks use the API above.
+    pub read_endpoint: Option<String>,
+    pub bucket: String,
+    pub api_key: Zeroizing<String>,
+}
+
+/// Percent-encodes every byte except RFC 3986 unreserved characters. Keys are
+/// encoded as one segment, so a `/` in an object key is sent as `%2F`.
+fn encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The ScriptC-style object storage HTTP API: bucket operations and raw
+/// object upload/download under `/api/v1`, authorised by a bearer API key.
+pub struct ApiObjectStore {
+    base: String,
+    read_base: Option<String>,
+    bucket: String,
+    api_key: Zeroizing<String>,
+    agent: ureq::Agent,
+}
+
+fn checked_base(raw: &str, what: &str) -> Result<String, StorageError> {
+    let url = url::Url::parse(raw.trim()).map_err(|_| StorageError::ObjectStore(what.into()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(StorageError::ObjectStore(format!(
+            "{what}: endpoint must be http or https"
+        )));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+impl ApiObjectStore {
+    pub fn new(config: ApiConfig) -> Result<Self, StorageError> {
+        let base = checked_base(&config.endpoint, "invalid endpoint URL")?;
+        let read_base = config
+            .read_endpoint
+            .as_deref()
+            .map(|raw| checked_base(raw, "invalid read endpoint URL"))
+            .transpose()?
+            .filter(|raw| raw != &base);
+        let bucket = config.bucket.trim().to_owned();
+        if bucket.len() < 3
+            || bucket.len() > 63
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'-' || b.is_ascii_digit())
+            || !bucket.as_bytes()[0].is_ascii_alphanumeric()
+            || !bucket.as_bytes()[bucket.len() - 1].is_ascii_alphanumeric()
+        {
+            return Err(StorageError::ObjectStore("invalid bucket name".into()));
+        }
+        if config.api_key.trim().is_empty() {
+            return Err(StorageError::ObjectStore(
+                "no object storage API key configured".into(),
+            ));
+        }
+        Ok(Self {
+            base,
+            read_base,
+            bucket,
+            api_key: config.api_key,
+            agent: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_read(Duration::from_secs(60))
+                .timeout_write(Duration::from_secs(60))
+                .build(),
+        })
+    }
+
+    fn authorization(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!("Bearer {}", self.api_key.as_str()))
+    }
+
+    fn object_url(&self, key: &str) -> String {
+        format!(
+            "{}/api/v1/buckets/{}/objects/{}",
+            self.base,
+            encode_component(&self.bucket),
+            encode_component(key)
+        )
+    }
+
+    /// Public read URL on a host that serves objects at `/<bucket>/<key>`.
+    /// A cache-busting query keeps reloads from seeing an earlier version of
+    /// an object whose key was overwritten in place.
+    fn read_url(&self, base: &str, key: &str) -> String {
+        let path = key
+            .split('/')
+            .map(encode_component)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!(
+            "{}/{}/{}?devspace={}",
+            base,
+            encode_component(&self.bucket),
+            path,
+            crate::new_id()
+        )
+    }
+
+    /// Creates the bucket when it does not exist yet. Fails only when the
+    /// server rejects the request for another reason.
+    pub fn ensure_bucket(&self) -> Result<(), StorageError> {
+        let bucket_url = format!(
+            "{}/api/v1/buckets/{}",
+            self.base,
+            encode_component(&self.bucket)
+        );
+        match self
+            .agent
+            .get(&bucket_url)
+            .set("Authorization", &self.authorization())
+            .call()
+        {
+            Ok(_) => return Ok(()),
+            Err(ureq::Error::Status(404, _)) => {}
+            Err(e) => return Err(request_error(e)),
+        }
+        let body = format!("{{\"name\":\"{}\"}}", self.bucket);
+        match self
+            .agent
+            .post(&format!("{}/api/v1/buckets", self.base))
+            .set("Authorization", &self.authorization())
+            .set("Content-Type", "application/json")
+            .send_string(&body)
+        {
+            Ok(_) | Err(ureq::Error::Status(409, _)) => Ok(()),
+            Err(e) => Err(request_error(e)),
+        }
+    }
+}
+
+impl ObjectStore for ApiObjectStore {
+    fn put(&self, key: &str, content: &mut dyn Read, len: u64) -> Result<(), StorageError> {
+        check_key(key)?;
+        let url = self.object_url(key);
+        let auth = self.authorization();
+        self.agent
+            .put(&url)
+            .set("Authorization", &auth)
+            .set("Content-Length", &len.to_string())
+            .send(content.take(len))
+            .map_err(request_error)?;
+        Ok(())
+    }
+
+    fn get(&self, key: &str) -> Result<Box<dyn Read + Send>, StorageError> {
+        check_key(key)?;
+        if let Some(base) = &self.read_base {
+            let url = self.read_url(base, key);
+            if let Ok(response) = self.agent.get(&url).call() {
+                return Ok(Box::new(response.into_reader()));
+            }
+        }
+        let url = self.object_url(key);
+        let auth = self.authorization();
+        let response = self
+            .agent
+            .get(&url)
+            .set("Authorization", &auth)
+            .call()
+            .map_err(request_error)?;
+        Ok(Box::new(response.into_reader()))
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StorageError> {
+        check_key(key)?;
+        let url = self.object_url(key);
+        let auth = self.authorization();
+        match self.agent.delete(&url).set("Authorization", &auth).call() {
+            Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
+            Err(e) => Err(request_error(e)),
+        }
+    }
+}
+
 /// An S3-compatible store (path-style addressing, which self-hosted servers
 /// expect).
 pub struct S3ObjectStore {
@@ -239,6 +431,68 @@ mod tests {
             access_key: std::env::var("DEVSPACE_TEST_S3_ACCESS_KEY").ok()?,
             secret_key: Zeroizing::new(secret.to_owned()),
         })
+    }
+
+    #[test]
+    fn api_store_encodes_keys_and_rejects_bad_settings() {
+        let config = || ApiConfig {
+            endpoint: "http://127.0.0.1:3001/".into(),
+            read_endpoint: Some("https://s3.sidqi.me/".into()),
+            bucket: "devspace".into(),
+            api_key: Zeroizing::new("test-api-key-1234".into()),
+        };
+        let store = ApiObjectStore::new(config()).unwrap();
+        assert_eq!(
+            store.object_url("projects/1/notes/a.md"),
+            "http://127.0.0.1:3001/api/v1/buckets/devspace/objects/projects%2F1%2Fnotes%2Fa.md"
+        );
+        let read = store.read_url(store.read_base.as_deref().unwrap(), "projects/1/notes/a.md");
+        assert!(read.starts_with("https://s3.sidqi.me/devspace/projects/1/notes/a.md?devspace="));
+        let mut bad = config();
+        bad.bucket = "bad bucket".into();
+        assert!(ApiObjectStore::new(bad).is_err());
+        let mut bad = config();
+        bad.endpoint = "file:///tmp".into();
+        assert!(ApiObjectStore::new(bad).is_err());
+        let mut bad = config();
+        bad.read_endpoint = Some("file:///tmp".into());
+        assert!(ApiObjectStore::new(bad).is_err());
+        let mut bad = config();
+        bad.api_key = Zeroizing::new("  ".into());
+        assert!(ApiObjectStore::new(bad).is_err());
+    }
+
+    /// Runs only against a real HTTP object storage API.
+    #[test]
+    fn api_store_round_trips() {
+        let (Ok(endpoint), Ok(key)) = (
+            std::env::var("DEVSPACE_TEST_OBJECT_API_ENDPOINT"),
+            std::env::var("DEVSPACE_TEST_OBJECT_API_KEY"),
+        ) else {
+            return;
+        };
+        let bucket = std::env::var("DEVSPACE_TEST_OBJECT_API_BUCKET")
+            .unwrap_or_else(|_| "devspace-test".into());
+        let store = ApiObjectStore::new(ApiConfig {
+            endpoint,
+            read_endpoint: None,
+            bucket,
+            api_key: Zeroizing::new(key),
+        })
+        .unwrap();
+        store.ensure_bucket().unwrap();
+        store.ensure_bucket().unwrap();
+        round_trip(&store);
+        let error = ApiObjectStore::new(ApiConfig {
+            endpoint: store.base.clone(),
+            read_endpoint: None,
+            bucket: store.bucket.clone(),
+            api_key: Zeroizing::new("wrong-api-key-1234".into()),
+        })
+        .unwrap()
+        .put("a", &mut b"x".as_slice(), 1)
+        .unwrap_err();
+        assert!(!error.to_string().contains("wrong-api-key"));
     }
 
     /// Runs only against a real server (see `DEVSPACE_TEST_S3_*`).

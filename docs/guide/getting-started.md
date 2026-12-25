@@ -2,7 +2,7 @@
 
 Devspace is a workspace for developers. It keeps your projects, tasks, notes, files, credentials and git history in one place, and starts your own IDE and terminal. It does not replace your IDE: it is the layer around it.
 
-Your data is kept on servers you run: a MySQL database and S3-compatible object storage, which can both be on this computer. The app needs those two servers to start. See [Settings and data](topic:settings).
+Your data is kept on servers you run: a MySQL database and object storage, which can both be on this computer. The app needs those two servers to start. See [Settings and data](topic:settings).
 
 ## Signing in
 

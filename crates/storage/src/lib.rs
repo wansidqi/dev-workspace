@@ -39,7 +39,9 @@ pub use github_token::{clear_github_token, load_github_token, save_github_token}
 pub use issue_links::IssueLinkRepo;
 pub use mysql_db::{register_machine, run_migrations};
 pub use notes::NoteRepo;
-pub use objects::{MemoryObjectStore, ObjectStore, S3Config, S3ObjectStore};
+pub use objects::{
+    ApiConfig, ApiObjectStore, MemoryObjectStore, ObjectStore, S3Config, S3ObjectStore,
+};
 pub use paths::WorkspacePaths;
 pub use project_folders::ProjectFolderRepo;
 pub use projects::ProjectRepo;
