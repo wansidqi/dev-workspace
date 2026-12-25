@@ -7,8 +7,8 @@ use devspace_core::AttachmentId;
 use gpui::{div, prelude::*, px, Context, Entity, PathPromptOptions, SharedString, Window};
 
 use crate::attach_flow::{attach_notice, attach_paths};
+use crate::attachment_preview::AttachmentPreview;
 use crate::date::format_date;
-use crate::external::{open_attachment, reveal, OpenOutcome};
 use crate::state::AppState;
 use crate::theme::GlassTheme;
 use crate::ui::{button, icon, icon_button, notice, ButtonKind, Icon};
@@ -16,6 +16,8 @@ use crate::ui::{button, icon, icon_button, notice, ButtonKind, Icon};
 pub struct ProjectFiles {
     state: Entity<AppState>,
     theme: GlassTheme,
+    /// Shared in-app attachment preview modal.
+    preview: Entity<AttachmentPreview>,
     /// Copy picked files into the workspace (true) or only link their path.
     /// Result of the last action: (message, is_error).
     notice: Option<(String, bool)>,
@@ -24,10 +26,15 @@ pub struct ProjectFiles {
 }
 
 impl ProjectFiles {
-    pub fn new(state: Entity<AppState>, theme: GlassTheme) -> Self {
+    pub fn new(
+        state: Entity<AppState>,
+        theme: GlassTheme,
+        preview: Entity<AttachmentPreview>,
+    ) -> Self {
         Self {
             state,
             theme,
+            preview,
             notice: None,
             hovered: None,
         }
@@ -54,43 +61,21 @@ impl ProjectFiles {
         .detach();
     }
 
-    fn open_file(&mut self, id: AttachmentId, cx: &mut Context<Self>) {
-        let found = {
-            let state = self.state.read(cx);
-            state
-                .attachments
-                .iter()
-                .find(|a| a.id == id)
-                .and_then(|a| state.attachment_path(a).map(|p| (p, a.name.clone())))
-        };
-        self.notice = Some(match found {
-            None => ("That file is missing or outside the workspace".into(), true),
-            Some((path, name)) => match open_attachment(&path, &name) {
-                Ok(OpenOutcome::Opened) => (format!("Opened {name}"), false),
-                Ok(OpenOutcome::Revealed) => (
-                    "Shown in the folder — programs and scripts are never launched from here"
-                        .into(),
-                    false,
-                ),
-                Err(message) => (message, true),
-            },
-        });
-        cx.notify();
-    }
-
-    fn reveal_file(&mut self, id: AttachmentId, cx: &mut Context<Self>) {
-        let path = {
-            let state = self.state.read(cx);
-            state
-                .attachments
-                .iter()
-                .find(|a| a.id == id)
-                .and_then(|a| state.attachment_path(a))
-        };
-        self.notice = match path {
-            None => Some(("That file is missing or outside the workspace".into(), true)),
-            Some(path) => reveal(&path).err().map(|message| (message, true)),
-        };
+    fn open_file(&mut self, id: AttachmentId, window: &mut Window, cx: &mut Context<Self>) {
+        let attachment = self
+            .state
+            .read(cx)
+            .attachments
+            .iter()
+            .find(|attachment| attachment.id == id)
+            .cloned();
+        if let Some(attachment) = attachment {
+            self.preview
+                .update(cx, |preview, cx| preview.open(&attachment, window, cx));
+            self.notice = None;
+        } else {
+            self.notice = Some(("That file is missing or outside the workspace".into(), true));
+        }
         cx.notify();
     }
 }
@@ -166,7 +151,9 @@ impl Render for ProjectFiles {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_file(id, cx)))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.open_file(id, window, cx)),
+                    )
                     .child(icon(Icon::Paperclip, 15.0, theme.text_muted))
                     .child(
                         div()
@@ -191,41 +178,23 @@ impl Render for ProjectFiles {
                     )
                     .when(hovered, |d| {
                         d.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .child(
-                                    icon_button(
-                                        &theme,
-                                        Icon::FolderOpen,
-                                        ("project-file-reveal", key),
-                                        theme.text_primary,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.reveal_file(id, cx);
-                                            cx.stop_propagation();
-                                        },
-                                    )),
+                            div().flex().flex_none().items_center().child(
+                                icon_button(
+                                    &theme,
+                                    Icon::Trash,
+                                    ("project-file-remove", key),
+                                    theme.danger,
                                 )
-                                .child(
-                                    icon_button(
-                                        &theme,
-                                        Icon::Trash,
-                                        ("project-file-remove", key),
-                                        theme.danger,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.state.update(cx, |state, cx| {
-                                                state.remove_attachment(id);
-                                                cx.notify();
-                                            });
-                                            cx.stop_propagation();
-                                        },
-                                    )),
-                                ),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.state.update(cx, |state, cx| {
+                                            state.remove_attachment(id);
+                                            cx.notify();
+                                        });
+                                        cx.stop_propagation();
+                                    },
+                                )),
+                            ),
                         )
                     })
             }))

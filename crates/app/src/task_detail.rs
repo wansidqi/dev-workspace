@@ -18,8 +18,8 @@ use gpui::{
 };
 
 use crate::attach_flow::{attach_notice, attach_paths};
+use crate::attachment_preview::AttachmentPreview;
 use crate::date::{format_date, format_iso_date, parse_date};
-use crate::external::{open_attachment, reveal, OpenOutcome};
 use crate::issue_sync::{load_token, remote_for, IssueSync};
 use crate::markdown::{self, Block};
 use crate::markdown_view;
@@ -105,6 +105,8 @@ pub struct TaskDetail {
     new_subtask_input: Entity<TextInput>,
     /// Pulls and pushes this task's GitHub issue; also says what went wrong.
     issue_sync: Entity<IssueSync>,
+    /// Shared in-app attachment preview modal.
+    attachment_preview: Entity<AttachmentPreview>,
     /// The parsed body note, kept until the note changes.
     body_cache: Option<BodyCache>,
     /// Text selection of the body preview (each text registers with it).
@@ -190,6 +192,7 @@ impl TaskDetail {
         theme: GlassTheme,
         task_id: TaskId,
         issue_sync: Entity<IssueSync>,
+        attachment_preview: Entity<AttachmentPreview>,
     ) -> Self {
         let new_subtask_input = cx.new(|cx| TextInput::new(cx, "New subtask…", theme));
         let me = cx.entity();
@@ -273,6 +276,7 @@ impl TaskDetail {
             tab,
             new_subtask_input,
             issue_sync,
+            attachment_preview,
             body_cache: None,
             preview_select: Default::default(),
             alert_folds: Default::default(),
@@ -1036,32 +1040,10 @@ impl TaskDetail {
         .detach();
     }
 
-    fn open_file(&mut self, attachment: &Attachment, cx: &mut Context<Self>) {
-        let Some(path) = self.state.read(cx).attachment_path(attachment) else {
-            self.notice = Some(("That file is missing or outside the workspace".into(), true));
-            cx.notify();
-            return;
-        };
-        self.notice = Some(match open_attachment(&path, &attachment.name) {
-            Ok(OpenOutcome::Opened) => (format!("Opened {}", attachment.name), false),
-            Ok(OpenOutcome::Revealed) => (
-                "Shown in the folder — programs and scripts are never launched from here".into(),
-                false,
-            ),
-            Err(message) => (message, true),
-        });
-        cx.notify();
-    }
-
-    fn reveal_file(&mut self, attachment: &Attachment, cx: &mut Context<Self>) {
-        let Some(path) = self.state.read(cx).attachment_path(attachment) else {
-            self.notice = Some(("That file is missing or outside the workspace".into(), true));
-            cx.notify();
-            return;
-        };
-        if let Err(message) = reveal(&path) {
-            self.notice = Some((message, true));
-        }
+    fn open_file(&mut self, attachment: &Attachment, window: &mut Window, cx: &mut Context<Self>) {
+        self.attachment_preview
+            .update(cx, |preview, cx| preview.open(attachment, window, cx));
+        self.notice = None;
         cx.notify();
     }
 
@@ -1690,12 +1672,13 @@ impl TaskDetail {
         let rows = attachments.into_iter().map(|attachment| {
             let id: AttachmentId = attachment.id;
             let for_open = attachment.clone();
-            let for_reveal = attachment.clone();
             self.row()
                 .id(("attachment", id.0 as u64))
                 .cursor_pointer()
                 .hover(move |s| s.bg(theme.surface_hover))
-                .on_click(cx.listener(move |this, _, _, cx| this.open_file(&for_open, cx)))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.open_file(&for_open, window, cx)),
+                )
                 .child(icon(Icon::Paperclip, 16.0, theme.text_muted))
                 .child(
                     div()
@@ -1719,38 +1702,21 @@ impl TaskDetail {
                         ),
                 )
                 .child(
-                    row_actions()
-                        .child(
-                            icon_button(
-                                &theme,
-                                Icon::FolderOpen,
-                                ("attachment-reveal", id.0 as u64),
-                                theme.text_primary,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.reveal_file(&for_reveal, cx);
-                                    cx.stop_propagation();
-                                },
-                            )),
+                    row_actions().child(
+                        icon_button(
+                            &theme,
+                            Icon::Trash,
+                            ("attachment-remove", id.0 as u64),
+                            theme.danger,
                         )
-                        .child(
-                            icon_button(
-                                &theme,
-                                Icon::Trash,
-                                ("attachment-remove", id.0 as u64),
-                                theme.danger,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.state.update(cx, |state, cx| {
-                                        state.remove_attachment(id);
-                                        cx.notify();
-                                    });
-                                    cx.stop_propagation();
-                                },
-                            )),
-                        ),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.update(cx, |state, cx| {
+                                state.remove_attachment(id);
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        })),
+                    ),
                 )
                 .into_any_element()
         });

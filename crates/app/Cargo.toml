@@ -18,6 +18,8 @@ devspace-runner = { path = "../runner" }
 rusqlite = { version = "0.31", features = ["bundled"] }
 unicode-segmentation = "1"
 pulldown-cmark = { version = "0.12", default-features = false }
+pdfium-render = "0.9"
+image = { version = "0.25", default-features = false, features = ["png"] }
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

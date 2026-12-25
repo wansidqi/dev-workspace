@@ -103,8 +103,8 @@ remaining gap is visible at a glance.
       rejected for open and delete); deleting a task deletes its (and its
       subtasks') copied files and note files, not just the db rows.
 - [x] Project-level attachments: a "Files" section on the project page (`project_files.rs`) with the same copy-or-link choice, open (programs only revealed) and remove as the task tab; the attach loop is shared in `attach_flow.rs`. Tested in `AppState`; the section itself has not been clicked by hand.
-- [ ] Built-in PDF viewer (PDFs open in the default app for now)
-- [ ] Image preview, rename, drag-and-drop onto the page
+- [x] Built-in attachment preview (`attachment_preview.rs`): clicking a file opens an in-app modal. PDFs render pages with `pdfium-render` using an embedded Windows x64 `pdfium.dll` extracted to `cache/pdfium`; images use GPUI's image element; Markdown uses the note renderer; UTF-8 text/code shows as monospaced text. Other formats show a message that no in-app preview is available for them. Rendering and downloads run off the UI thread; PDFs are capped at 25 pages. Pages and images are centered, multi-page PDFs scroll, and PDFs/images have zoom controls (50%-300%).
+- [ ] Rename, drag-and-drop onto the page
 
 ## Credentials vault
 

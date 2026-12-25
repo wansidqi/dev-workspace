@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod attach_flow;
+mod attachment_preview;
 mod changes_model;
 mod changes_view;
 mod clipboard_html;
@@ -56,6 +57,7 @@ mod workspace_tools;
 
 use crate::theme::TypeScale;
 use anyhow::{Context as _, Result};
+use attachment_preview::AttachmentPreview;
 use changes_view::ChangesView;
 use commit_browser::CommitBrowser;
 use credentials_panel::CredentialsPanel;
@@ -207,6 +209,8 @@ struct Root {
     workspace_tools: Entity<WorkspaceTools>,
     /// Project-level attachments section on the project page.
     project_files: Entity<ProjectFiles>,
+    /// In-app preview modal for images, PDFs and text attachments.
+    attachment_preview: Entity<AttachmentPreview>,
     /// The Google sign-in gate shown while no account is signed in.
     sign_in: Entity<SignInView>,
 }
@@ -393,6 +397,8 @@ impl Root {
         self.alert_folds.borrow_mut().clear();
         self.terminal_panel
             .update(cx, |panel, cx| panel.close_all(cx));
+        self.attachment_preview
+            .update(cx, |preview, cx| preview.close(cx));
         self.run_panel.update(cx, |panel, cx| panel.close_all(cx));
         self.issue_sync.update(cx, |sync, cx| sync.reset(cx));
         self.credentials_panel
@@ -617,9 +623,10 @@ impl Root {
         let theme = self.theme;
         let issue_sync = self.issue_sync.clone();
         let state = self.state.clone();
+        let preview = self.attachment_preview.clone();
         let root = cx.entity();
         let detail = cx.new(|cx| {
-            let mut detail = TaskDetail::new(cx, state, theme, task, issue_sync);
+            let mut detail = TaskDetail::new(cx, state, theme, task, issue_sync, preview.clone());
             let close_root = root.clone();
             detail.on_close = Some(Box::new(move |_window, cx| {
                 close_root.update(cx, |root, cx| {
@@ -1183,6 +1190,7 @@ impl Render for Root {
                     .child(canvas),
             )
             .children(self.palette.clone())
+            .child(self.attachment_preview.clone())
             .children(toast)
     }
 }
@@ -1444,7 +1452,11 @@ fn main() -> Result<()> {
                             root_for_sign_out.update(cx, |root, cx| root.sign_out(window, cx));
                         }));
                     });
-                    let project_files = cx.new(|_| ProjectFiles::new(state.clone(), theme));
+                    let attachment_preview =
+                        cx.new(|cx| AttachmentPreview::new(cx, state.clone(), theme));
+                    let project_files = cx.new(|_| {
+                        ProjectFiles::new(state.clone(), theme, attachment_preview.clone())
+                    });
                     let issue_sync =
                         cx.new(|cx| IssueSync::new(cx, state.clone(), settings.clone()));
                     let mut root = Root {
@@ -1453,6 +1465,7 @@ fn main() -> Result<()> {
                         settings: settings.clone(),
                         workspace_tools,
                         project_files,
+                        attachment_preview,
                         state,
                         theme,
                         new_project_input,

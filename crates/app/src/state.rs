@@ -109,6 +109,43 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Where an attachment's local copy is kept, or `None` if its key is not a
+/// plain relative path.
+fn attachment_cache_path(
+    paths: &WorkspacePaths,
+    attachment: &Attachment,
+) -> Option<std::path::PathBuf> {
+    devspace_core::is_safe_relative_path(&attachment.file_path)
+        .then(|| paths.root().join("cache").join(&attachment.file_path))
+}
+
+/// Downloads an attachment into the local cache when it is not there yet.
+/// Free function so preview loading can run on the background executor.
+pub fn cached_attachment_path(
+    paths: &WorkspacePaths,
+    objects: &dyn ObjectStore,
+    attachment: &Attachment,
+) -> Option<std::path::PathBuf> {
+    let path = attachment_cache_path(paths, attachment)?;
+    if path.is_file() {
+        return Some(path);
+    }
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let partial = path.with_extension("partial");
+    let fetched = objects
+        .get(&attachment.file_path)
+        .ok()
+        .and_then(|mut from| {
+            let mut to = std::fs::File::create(&partial).ok()?;
+            std::io::copy(&mut from, &mut to).ok()
+        });
+    if fetched.is_none() || std::fs::rename(&partial, &path).is_err() {
+        let _ = std::fs::remove_file(&partial);
+        return None;
+    }
+    Some(path)
+}
+
 impl AppState {
     pub fn new(conn: Connection, paths: WorkspacePaths, objects: Arc<dyn ObjectStore>) -> Self {
         let mut state = Self {
@@ -389,26 +426,14 @@ impl AppState {
 
     /// A local copy of the attachment for viewing, downloaded the first time.
     /// Objects are never rewritten under the same key, so a copy stays valid.
+    #[cfg(test)]
     pub fn attachment_path(&self, attachment: &Attachment) -> Option<std::path::PathBuf> {
-        let path = self.cache_path(attachment)?;
-        if path.is_file() {
-            return Some(path);
-        }
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        let partial = path.with_extension("partial");
-        let fetched = self
-            .objects
-            .get(&attachment.file_path)
-            .ok()
-            .and_then(|mut from| {
-                let mut to = std::fs::File::create(&partial).ok()?;
-                std::io::copy(&mut from, &mut to).ok()
-            });
-        if fetched.is_none() || std::fs::rename(&partial, &path).is_err() {
-            let _ = std::fs::remove_file(&partial);
-            return None;
-        }
-        Some(path)
+        cached_attachment_path(&self.paths, self.objects.as_ref(), attachment)
+    }
+
+    /// The object store, for background preview work outside the UI thread.
+    pub fn object_store(&self) -> Arc<dyn ObjectStore> {
+        self.objects.clone()
     }
 
     fn remove_contents(&self, attachment: &Attachment) {

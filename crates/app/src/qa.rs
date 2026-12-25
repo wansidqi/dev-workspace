@@ -8,7 +8,7 @@
 //! - `DEVSPACE_SIZE`: window size as `WIDTHxHEIGHT`
 //! - `DEVSPACE_VIEW`: `settings`, `history`, `run`, `timesheet`, `credentials`,
 //!   `docs[:<topic id>]`, `palette`, `terminal`,
-//!   `task:<id>[:notes|attachments|commits]` or `note:<id>`
+//!   `task:<id>[:notes|attachments|commits]`, `preview:<attachment id>` or `note:<id>`
 
 use std::path::PathBuf;
 
@@ -88,6 +88,19 @@ pub fn open_view(root: &mut Root, window: &mut Window, cx: &mut Context<Root>) {
                     if let Some(detail) = root.open_task.clone() {
                         detail.update(cx, |detail, cx| detail.show_tab(tab, cx));
                     }
+                }
+            } else if let Some(rest) = other.strip_prefix("preview:") {
+                let Ok(id) = rest.parse::<i64>() else { return };
+                let attachment = root
+                    .state
+                    .read(cx)
+                    .attachments
+                    .iter()
+                    .find(|attachment| attachment.id.0 == id)
+                    .cloned();
+                if let Some(attachment) = attachment {
+                    root.attachment_preview
+                        .update(cx, |preview, cx| preview.open(&attachment, window, cx));
                 }
             } else if let Some(rest) = other.strip_prefix("note:") {
                 let (id, mode) = rest.split_once(':').unwrap_or((rest, ""));

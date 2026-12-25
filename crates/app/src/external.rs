@@ -1,37 +1,10 @@
-//! Hands files to the operating system: open with the default application
-//! or reveal in the file manager. Arguments are passed as discrete process
-//! arguments (never through a shell), so file names can't inject commands.
+//! Hands links and folders to the operating system. Arguments are passed as
+//! discrete process arguments (never through a shell), so paths can't inject
+//! commands.
 
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
-
-use devspace_core::is_launch_risky;
-
-/// What happened when an attachment was "opened".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenOutcome {
-    Opened,
-    /// The file type could run code, so it was shown in the file manager
-    /// instead of being launched (attachments are untrusted input).
-    Revealed,
-}
-
-/// Opens `path` with its default application, unless `file_name` is a type
-/// that would execute (see [`is_launch_risky`]) — those are revealed instead.
-pub fn open_attachment(path: &Path, file_name: &str) -> Result<OpenOutcome, String> {
-    if is_launch_risky(file_name) {
-        reveal(path)?;
-        Ok(OpenOutcome::Revealed)
-    } else {
-        open(path)?;
-        Ok(OpenOutcome::Opened)
-    }
-}
-
-fn open(path: &Path) -> Result<(), String> {
-    open_target(path.as_os_str())
-}
 
 fn open_target(target: &OsStr) -> Result<(), String> {
     #[cfg(windows)]
