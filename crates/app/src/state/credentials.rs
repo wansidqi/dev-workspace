@@ -6,7 +6,7 @@
 //! wrapper that wipes it when dropped. Nothing here logs a value.
 
 use super::{now, AppState};
-use devspace_core::{CredentialId, CredentialKind, CredentialMeta};
+use devspace_core::{CredentialId, CredentialKind, CredentialMeta, ENV_CREDENTIAL_LABEL};
 use devspace_storage::new_id;
 use devspace_storage::{CredentialRepo, Secret, Vault, VaultRecord, VaultRepo};
 
@@ -152,6 +152,57 @@ impl AppState {
             self.credentials.retain(|c| c.id != id);
         }
     }
+
+    fn env_block_id(&self) -> Option<CredentialId> {
+        self.credentials
+            .iter()
+            .find(|c| c.label == ENV_CREDENTIAL_LABEL)
+            .map(|c| c.id)
+    }
+
+    /// Whether the selected project has a saved `.env` block.
+    pub fn has_env_block(&self) -> bool {
+        self.env_block_id().is_some()
+    }
+
+    /// Decrypts the selected project's `.env` block, if one is saved.
+    pub fn reveal_env_block(&mut self) -> Result<Option<Secret<String>>, String> {
+        let Some(id) = self.env_block_id() else {
+            return Ok(None);
+        };
+        self.reveal_credential(id).map(Some)
+    }
+
+    /// Encrypts and stores the selected project's `.env` block. An empty or
+    /// whitespace-only block removes it instead.
+    pub fn save_env_block(&mut self, content: &str) -> Result<(), String> {
+        let normalized = devspace_core::normalize_env_block(content).map_err(|e| e.to_string())?;
+        if normalized.trim().is_empty() {
+            return self.delete_env_block();
+        }
+        if let Some(id) = self.env_block_id() {
+            self.replace_credential_value(id, &normalized)
+        } else {
+            self.add_credential(
+                ENV_CREDENTIAL_LABEL,
+                CredentialKind::Other,
+                "",
+                "",
+                &normalized,
+            )
+            .map(|_| ())
+        }
+    }
+
+    /// Deletes the selected project's `.env` block.
+    pub fn delete_env_block(&mut self) -> Result<(), String> {
+        let Some(id) = self.env_block_id() else {
+            return Ok(());
+        };
+        CredentialRepo::delete(&self.conn, id).map_err(|e| e.to_string())?;
+        self.credentials.retain(|c| c.id != id);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +332,73 @@ mod tests {
         state.delete_credential(id);
         state.select_project(a);
         assert_eq!(state.reveal_credential(id).unwrap().as_str(), "aaa");
+    }
+
+    #[test]
+    fn env_block_round_trip_validation_and_clear() {
+        let mut state = state();
+        assert!(!state.has_env_block());
+        assert!(state.reveal_env_block().unwrap().is_none());
+
+        state
+            .save_env_block("DB_URL=postgres://host/name\r\n\r\nAPI_KEY=abc")
+            .unwrap();
+        assert!(state.has_env_block());
+        assert_eq!(
+            state.reveal_env_block().unwrap().unwrap().as_str(),
+            "DB_URL=postgres://host/name\n\nAPI_KEY=abc"
+        );
+
+        // The individual credential accessed from the old view is untouched.
+        let id = state
+            .add_credential("legacy key", CredentialKind::Token, "", "", "old-secret")
+            .unwrap();
+        assert_eq!(state.reveal_credential(id).unwrap().as_str(), "old-secret");
+        assert_eq!(
+            state.reveal_env_block().unwrap().unwrap().as_str(),
+            "DB_URL=postgres://host/name\n\nAPI_KEY=abc"
+        );
+
+        state.save_env_block("API_KEY=rotated").unwrap();
+        assert_eq!(
+            state.reveal_env_block().unwrap().unwrap().as_str(),
+            "API_KEY=rotated"
+        );
+        // A broken line is refused and the previous block is untouched.
+        let err = state.save_env_block("NOT_A_PAIR").unwrap_err();
+        assert!(err.contains("line 1"));
+        assert_eq!(
+            state.reveal_env_block().unwrap().unwrap().as_str(),
+            "API_KEY=rotated"
+        );
+
+        // Survives a reselect (metadata reloads from the database).
+        let project = state.selected_project.unwrap();
+        state.select_project(project);
+        assert_eq!(
+            state.reveal_env_block().unwrap().unwrap().as_str(),
+            "API_KEY=rotated"
+        );
+
+        // Saving an empty block removes only the .env row.
+        state.save_env_block("  \n").unwrap();
+        assert!(!state.has_env_block());
+        assert!(state.reveal_env_block().unwrap().is_none());
+        assert_eq!(state.reveal_credential(id).unwrap().as_str(), "old-secret");
+    }
+
+    #[test]
+    fn env_block_is_per_project() {
+        let mut state = state();
+        let a = state.selected_project.unwrap();
+        state.save_env_block("A=1").unwrap();
+        state.create_project("Q");
+        assert!(!state.has_env_block());
+        assert!(state.reveal_env_block().unwrap().is_none());
+        state.save_env_block("Q=2").unwrap();
+        assert_eq!(state.reveal_env_block().unwrap().unwrap().as_str(), "Q=2");
+        state.select_project(a);
+        assert_eq!(state.reveal_env_block().unwrap().unwrap().as_str(), "A=1");
     }
 
     #[test]

@@ -24,8 +24,24 @@ The vault keeps a project's passwords, tokens and keys, encrypted. Open it from 
 - **Edit.** Change the label, username or host in place. To replace the secret, type the new value in the secret box and press **Replace**; an empty box keeps the old one.
 - **Delete.** Click once, then confirm with a second click.
 
+## Environment variables (.env)
+
+The vault also has a separate `.env` block per project for environment variables. It sits above the individual-credential form and is stored as its own encrypted entry, so your existing individual credentials stay separate and keep working as before.
+
+- **Add.** Press **Add .env variables** and write one `KEY=value` pair per line:
+  ```env
+  DB_HOST=localhost
+  DB_PASSWORD=hunter2
+  API_KEY=sk-live-xxxx
+  ```
+  Lines starting with `#` are comments and blank lines are ignored. An optional `export ` prefix is allowed. A line without `=` or with an invalid variable name is rejected, with the line number shown. Press **Save** (or `Ctrl+S`); **Cancel** (or `Esc`) discards the edit.
+- **Reveal.** Shows the whole block. It hides again by itself after 15 seconds, when you switch project and when you leave the view.
+- **Copy.** Copies the whole block to the clipboard. The clipboard is cleared after 30 seconds if it still holds the block.
+- **Edit.** Opens the saved block in the editor with its values decrypted for editing. An empty block removes it.
+- **Delete.** Click the trash button once, then confirm with the second click.
+
 ## Good to know
 
 - The database holds only the encrypted form. A 6-digit PIN is convenient but not strong: someone who copies the database can try every PIN. Keep the database private.
-- A secret can be up to 32 KiB and a label up to 100 characters.
-- Injecting a credential into a terminal as an environment variable is not available yet.
+- A secret can be up to 32 KiB and a label up to 100 characters. The `.env` block can also be up to 32 KiB.
+- Injecting a credential or the `.env` block into a terminal as environment variables is not available yet.

@@ -10,6 +10,9 @@ pub const MAX_CREDENTIAL_FIELD_CHARS: usize = 300;
 /// small enough that a paste mistake is refused instead of stored.
 pub const MAX_CREDENTIAL_VALUE_BYTES: usize = 32 * 1024;
 
+/// Label of the reserved credential row that holds a project's `.env` block.
+pub const ENV_CREDENTIAL_LABEL: &str = ".env";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialKind {
     Password,
@@ -79,6 +82,17 @@ pub enum CredentialError {
     FieldTooLong(&'static str),
     #[error("the {0} must not contain control characters")]
     FieldControlChar(&'static str),
+    #[error("the .env block is larger than {} KiB", MAX_CREDENTIAL_VALUE_BYTES / 1024)]
+    EnvTooLarge,
+    #[error("the .env block contains an invalid NUL character")]
+    EnvNul,
+    #[error("line {0}: expected KEY=VALUE")]
+    EnvLineMissingEquals(usize),
+    #[error(
+        "line {0}: variable name must start with a letter or underscore and contain only \
+         letters, digits and underscores"
+    )]
+    EnvLineInvalidKey(usize),
 }
 
 /// Checks a secret before it is stored. The message never includes the value.
@@ -106,6 +120,48 @@ pub fn normalize_credential_label(label: &str) -> Result<String, CredentialError
         return Err(CredentialError::LabelTooLong);
     }
     Ok(label)
+}
+
+/// True when `key` can name an environment variable: ASCII letters, digits
+/// and underscores, not starting with a digit.
+pub fn is_valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Cleans up a `.env` block before storing it: line endings become `\n`, and
+/// every non-empty, non-comment line must be `KEY=value` (an optional
+/// `export ` prefix is accepted). Comments, blank lines and values are kept
+/// as typed.
+pub fn normalize_env_block(text: &str) -> Result<String, CredentialError> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.len() > MAX_CREDENTIAL_VALUE_BYTES {
+        return Err(CredentialError::EnvTooLarge);
+    }
+    if normalized.contains('\0') {
+        return Err(CredentialError::EnvNul);
+    }
+    for (index, raw) in normalized.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let assignment = match line.strip_prefix("export") {
+            Some(rest) if rest.chars().next().is_some_and(char::is_whitespace) => rest.trim_start(),
+            _ => line,
+        };
+        let Some((key, _)) = assignment.split_once('=') else {
+            return Err(CredentialError::EnvLineMissingEquals(index + 1));
+        };
+        if !is_valid_env_key(key.trim()) {
+            return Err(CredentialError::EnvLineInvalidKey(index + 1));
+        }
+    }
+    Ok(normalized)
 }
 
 /// Trims an optional username or host. Empty is allowed; `name` only words
@@ -214,6 +270,39 @@ mod tests {
             validate_credential_value(&"x".repeat(MAX_CREDENTIAL_VALUE_BYTES + 1)).unwrap_err(),
             CredentialError::ValueTooLarge
         );
+    }
+
+    #[test]
+    fn env_blocks_are_normalized_and_checked_line_by_line() {
+        let input = "# database\r\nexport DB_HOST=localhost\r\nAPI_KEY=abc=def\r\n\r\n";
+        assert_eq!(
+            normalize_env_block(input).unwrap(),
+            "# database\nexport DB_HOST=localhost\nAPI_KEY=abc=def\n\n"
+        );
+        assert!(normalize_env_block("").unwrap().is_empty());
+        assert_eq!(
+            normalize_env_block("NOT AN ASSIGNMENT").unwrap_err(),
+            CredentialError::EnvLineMissingEquals(1)
+        );
+        assert_eq!(
+            normalize_env_block("# ok\n1BAD=x").unwrap_err(),
+            CredentialError::EnvLineInvalidKey(2)
+        );
+        assert_eq!(
+            normalize_env_block("BAD KEY=x").unwrap_err(),
+            CredentialError::EnvLineInvalidKey(1)
+        );
+        assert_eq!(
+            normalize_env_block("A=1\0").unwrap_err(),
+            CredentialError::EnvNul
+        );
+        let huge = format!("A={}", "x".repeat(MAX_CREDENTIAL_VALUE_BYTES));
+        assert_eq!(
+            normalize_env_block(&huge).unwrap_err(),
+            CredentialError::EnvTooLarge
+        );
+        assert!(is_valid_env_key("_A1"));
+        assert!(!is_valid_env_key(""));
     }
 
     #[test]

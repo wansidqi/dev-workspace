@@ -537,6 +537,16 @@ impl TextInput {
         self.marked_range = None;
     }
 
+    /// Fills the input with `text` and puts the caret at the end, without
+    /// selecting everything (used when opening the `.env` block for editing).
+    pub fn set_text_at_end(&mut self, text: impl Into<SharedString>) {
+        self.content = text.into();
+        let end = self.content.len();
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+    }
+
     pub fn reset(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.content = "".into();
         self.selected_range = 0..0;
