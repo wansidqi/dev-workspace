@@ -11,7 +11,8 @@ use crate::theme::TypeScale;
 use std::time::Duration;
 
 use devspace_core::{
-    CredentialId, CredentialKind, CredentialMeta, ProjectId, ENV_CREDENTIAL_LABEL,
+    env_block_display_name, is_env_block_label, CredentialId, CredentialKind, CredentialMeta,
+    ProjectId,
 };
 use devspace_storage::{Secret, VaultRecord};
 use gpui::{
@@ -72,14 +73,18 @@ pub struct CredentialsPanel {
     /// Bumped whenever the revealed secret changes, so an old auto-hide timer
     /// cannot hide a newer reveal.
     epoch: u64,
-    /// The project's `.env` block while editing it.
+    /// The name of the `.env` block being added or edited.
+    env_name_input: Entity<TextInput>,
+    /// The `.env` block's contents while adding or editing it.
     env_input: Entity<TextInput>,
+    /// The `.env` block being edited; `None` while adding a new one.
+    env_edit_id: Option<CredentialId>,
     /// The `.env` editor is open.
     env_editing: bool,
-    /// The decrypted `.env` block, shown after Reveal.
-    env_revealed: Option<Secret<String>>,
-    /// The `.env` block is waiting for a second click on delete.
-    env_confirm_delete: bool,
+    /// The decrypted `.env` block shown after Reveal, and which block it is.
+    env_revealed: Option<(CredentialId, Secret<String>)>,
+    /// The `.env` block waiting for a second click on delete.
+    env_confirm_delete: Option<CredentialId>,
     /// Auto-hide epoch for the `.env` reveal, separate from individual rows.
     env_epoch: u64,
     /// Project the view last rendered for; a change hides any revealed secret.
@@ -122,6 +127,7 @@ impl CredentialsPanel {
         let edit_host = plain(cx, "Host, IP or link (optional)");
         let edit_value = plain(cx, "New password (empty keeps the current one)");
         edit_value.update(cx, |input, _| input.masked = true);
+        let env_name_input = plain(cx, "Name, e.g. frontend (empty for default)");
         let env_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "KEY=value", theme);
             input.multiline = true;
@@ -202,32 +208,64 @@ impl CredentialsPanel {
             confirm_delete: None,
             editing: None,
             epoch: 0,
+            env_name_input,
             env_input,
+            env_edit_id: None,
             env_editing: false,
             env_revealed: None,
-            env_confirm_delete: false,
+            env_confirm_delete: None,
             env_epoch: 0,
             shown_project: None,
             on_close: None,
         }
     }
 
-    /// Opens the `.env` editor with the saved block, or empty when there is
-    /// none yet.
-    fn env_start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = self.state.update(cx, |state, _| state.reveal_env_block());
+    /// Opens the `.env` editor for a new block.
+    fn env_start_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.env_edit_id = None;
+        self.env_editing = true;
+        self.env_revealed = None;
+        self.env_confirm_delete = None;
+        self.notice = None;
+        self.env_epoch += 1;
+        self.env_name_input
+            .update(cx, |input, _| input.set_text_selected(""));
+        self.env_input
+            .update(cx, |input, _| input.set_text_selected(""));
+        let handle = self.env_name_input.read(cx).focus_handle.clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Opens the `.env` editor with one block's name and saved content.
+    fn env_start_edit(&mut self, id: CredentialId, window: &mut Window, cx: &mut Context<Self>) {
+        let result = self.state.update(cx, |state, _| state.reveal_env_block(id));
         match result {
-            Ok(existing) => {
-                let text = existing.map(|value| value.to_string()).unwrap_or_default();
+            Ok(Some(existing)) => {
+                let name = self
+                    .state
+                    .read(cx)
+                    .credentials
+                    .iter()
+                    .find(|c| c.id == id)
+                    .and_then(|m| m.label.strip_prefix(devspace_core::ENV_CREDENTIAL_PREFIX))
+                    .unwrap_or("")
+                    .to_string();
+                self.env_edit_id = Some(id);
+                self.env_name_input
+                    .update(cx, |input, _| input.set_text_selected(name));
                 self.env_input
-                    .update(cx, |input, _| input.set_text_at_end(text));
+                    .update(cx, |input, _| input.set_text_at_end(existing.to_string()));
                 self.env_editing = true;
                 self.env_revealed = None;
-                self.env_confirm_delete = false;
+                self.env_confirm_delete = None;
                 self.notice = None;
                 self.env_epoch += 1;
                 let handle = self.env_input.read(cx).focus_handle.clone();
                 window.focus(&handle, cx);
+            }
+            Ok(None) => {
+                self.notice = Some(("That .env block no longer exists".into(), true));
             }
             Err(message) => self.notice = Some((message, true)),
         }
@@ -236,29 +274,36 @@ impl CredentialsPanel {
 
     fn env_cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.env_editing = false;
-        self.env_input
-            .update(cx, |input, cx| input.reset(window, cx));
+        self.env_edit_id = None;
+        for input in [&self.env_name_input, &self.env_input] {
+            input.update(cx, |input, cx| input.reset(window, cx));
+        }
         self.notice = None;
         cx.notify();
     }
 
     fn env_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.env_name_input.read(cx).content.to_string();
         let content = self.env_input.read(cx).content.to_string();
+        let editing = self.env_edit_id;
+        let was_empty = content.trim().is_empty();
         let result = self.state.update(cx, |state, cx| {
-            let result = state.save_env_block(&content);
+            let result = state.save_env_block(editing, &name, &content);
             cx.notify();
             result
         });
         match result {
             Ok(()) => {
                 self.env_editing = false;
-                self.env_input
-                    .update(cx, |input, cx| input.reset(window, cx));
+                self.env_edit_id = None;
+                for input in [&self.env_name_input, &self.env_input] {
+                    input.update(cx, |input, cx| input.reset(window, cx));
+                }
                 self.env_revealed = None;
-                self.env_confirm_delete = false;
+                self.env_confirm_delete = None;
                 self.env_epoch += 1;
                 self.notice = Some((
-                    if content.trim().is_empty() {
+                    if was_empty {
                         "Environment variables removed".into()
                     } else {
                         "Environment variables saved and encrypted".into()
@@ -277,15 +322,14 @@ impl CredentialsPanel {
         cx.notify();
     }
 
-    fn env_reveal(&mut self, cx: &mut Context<Self>) {
-        self.env_confirm_delete = false;
-        let result = self.state.update(cx, |state, _| state.reveal_env_block());
+    fn env_reveal(&mut self, id: CredentialId, cx: &mut Context<Self>) {
+        self.env_confirm_delete = None;
+        let result = self.state.update(cx, |state, _| state.reveal_env_block(id));
         match result {
             Ok(Some(value)) => {
                 self.env_epoch += 1;
                 let epoch = self.env_epoch;
-                self.env_editing = false;
-                self.env_revealed = Some(value);
+                self.env_revealed = Some((id, value));
                 self.notice = None;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(REVEAL_FOR).await;
@@ -299,16 +343,16 @@ impl CredentialsPanel {
             }
             Ok(None) => {
                 self.env_revealed = None;
-                self.notice = Some(("No .env block saved yet".into(), false));
+                self.notice = Some(("That .env block no longer exists".into(), true));
             }
             Err(message) => self.notice = Some((message, true)),
         }
         cx.notify();
     }
 
-    fn env_copy(&mut self, cx: &mut Context<Self>) {
-        self.env_confirm_delete = false;
-        let result = self.state.update(cx, |state, _| state.reveal_env_block());
+    fn env_copy(&mut self, id: CredentialId, cx: &mut Context<Self>) {
+        self.env_confirm_delete = None;
+        let result = self.state.update(cx, |state, _| state.reveal_env_block(id));
         match result {
             Ok(Some(value)) => {
                 let text = value.to_string();
@@ -334,33 +378,46 @@ impl CredentialsPanel {
                 })
                 .detach();
             }
-            Ok(None) => self.notice = Some(("No .env block saved yet".into(), false)),
+            Ok(None) => {
+                self.notice = Some(("That .env block no longer exists".into(), true));
+            }
             Err(message) => self.notice = Some((message, true)),
         }
         cx.notify();
     }
 
-    fn env_delete(&mut self, cx: &mut Context<Self>) {
-        if !self.env_confirm_delete {
-            self.env_confirm_delete = true;
+    fn env_delete(&mut self, id: CredentialId, cx: &mut Context<Self>) {
+        if self.env_confirm_delete != Some(id) {
+            self.env_confirm_delete = Some(id);
             cx.notify();
             return;
         }
-        self.env_confirm_delete = false;
+        self.env_confirm_delete = None;
         let result = self.state.update(cx, |state, cx| {
-            let result = state.delete_env_block();
+            let result = state.delete_env_block(id);
             cx.notify();
             result
         });
         match result {
             Ok(()) => {
-                self.env_revealed = None;
-                self.env_editing = false;
-                self.env_input.update(cx, |input, cx| {
-                    input.set_text_selected("");
-                    cx.notify();
-                });
-                self.env_epoch += 1;
+                if self.env_edit_id == Some(id) {
+                    self.env_editing = false;
+                    self.env_edit_id = None;
+                    for input in [&self.env_name_input, &self.env_input] {
+                        input.update(cx, |input, cx| {
+                            input.set_text_selected("");
+                            cx.notify();
+                        });
+                    }
+                }
+                if self
+                    .env_revealed
+                    .as_ref()
+                    .is_some_and(|(shown, _)| *shown == id)
+                {
+                    self.env_revealed = None;
+                    self.env_epoch += 1;
+                }
                 self.notice = Some(("Environment variables deleted".into(), false));
             }
             Err(message) => self.notice = Some((message, true)),
@@ -459,12 +516,15 @@ impl CredentialsPanel {
         self.confirm_delete = None;
         self.epoch += 1;
         self.env_revealed = None;
-        self.env_confirm_delete = false;
+        self.env_confirm_delete = None;
         self.env_editing = false;
-        self.env_input.update(cx, |input, cx| {
-            input.set_text_selected("");
-            cx.notify();
-        });
+        self.env_edit_id = None;
+        for input in [&self.env_name_input, &self.env_input] {
+            input.update(cx, |input, cx| {
+                input.set_text_selected("");
+                cx.notify();
+            });
+        }
         self.env_epoch += 1;
         cx.notify();
     }
@@ -482,8 +542,9 @@ impl CredentialsPanel {
         self.shown_project = None;
         self.epoch += 1;
         self.env_revealed = None;
-        self.env_confirm_delete = false;
+        self.env_confirm_delete = None;
         self.env_editing = false;
+        self.env_edit_id = None;
         self.env_epoch += 1;
         for input in [
             &self.label_input,
@@ -496,6 +557,7 @@ impl CredentialsPanel {
             &self.edit_username,
             &self.edit_host,
             &self.edit_value,
+            &self.env_name_input,
             &self.env_input,
         ] {
             input.update(cx, |input, cx| input.reset(window, cx));
@@ -1230,13 +1292,19 @@ impl CredentialsPanel {
                             .t_body()
                             .t_strong()
                             .text_color(theme.text_primary)
-                            .child("Edit .env"),
+                            .child(if self.env_edit_id.is_some() {
+                                "Edit .env block"
+                            } else {
+                                "Add .env block"
+                            }),
                     ),
             )
             .child(div().t_small().text_color(theme.text_secondary).child(
-                "One KEY=value per line. Lines starting with # are comments. \
-                         Values are visible while editing and encrypted when saved.",
+                "One KEY=value per line. Lines starting with # are comments. Leave \
+                 the name empty for the default block. Values are visible while \
+                 editing and encrypted when saved.",
             ))
+            .child(self.field("NAME (OPTIONAL)", &self.env_name_input))
             .child(
                 self.field("ENVIRONMENT VARIABLES (.env)", &self.env_input)
                     .t_code(),
@@ -1275,101 +1343,117 @@ impl CredentialsPanel {
             .into_any_element()
     }
 
-    fn env_view_card(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// One `.env` block row: name, actions and the revealed text when shown.
+    fn env_block_row(&self, meta: &CredentialMeta, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
-        let is_shown = self.env_revealed.is_some();
+        let id = meta.id;
+        let uid = id.0 as u64;
+        let name = env_block_display_name(&meta.label);
         let shown = self
             .env_revealed
             .as_ref()
-            .map(|value| SharedString::from(value.to_string()));
+            .filter(|(shown, _)| *shown == id)
+            .map(|(_, value)| SharedString::from(value.to_string()));
+        let is_shown = shown.is_some();
+        let confirming = self.env_confirm_delete == Some(id);
         div()
             .flex()
             .flex_col()
-            .w_full()
-            .max_w(px(720.0))
-            .gap(theme.space_3)
-            .p(theme.space_4)
-            .rounded(theme.radius_md)
-            .bg(theme.surface_raised)
-            .border_1()
-            .border_color(theme.border_light)
+            .gap(theme.space_2)
+            .py(theme.space_3)
+            .border_t_1()
+            .border_color(theme.border_subtle)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(theme.space_2)
-                    .child(icon(Icon::Key, 15.0, theme.accent))
+                    .gap(theme.space_3)
+                    .child(icon(Icon::Key, 15.0, theme.text_muted))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .t_body()
                             .t_strong()
                             .text_color(theme.text_primary)
-                            .child("Environment variables (.env)"),
-                    ),
-            )
-            .child(div().t_small().text_color(theme.text_secondary).child(
-                "One encrypted block of KEY=value lines for this project. \
-                         The block stays hidden until you reveal it.",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(theme.space_2)
+                            .truncate()
+                            .child(SharedString::from(name)),
+                    )
                     .child(
-                        ui::button(
-                            &theme,
-                            "cred-env-reveal",
-                            ButtonKind::Secondary,
-                            Some(if is_shown { Icon::EyeOff } else { Icon::Eye }),
-                            if is_shown { "Hide" } else { "Reveal" },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.env_revealed.is_some() {
-                                this.env_hide_revealed(cx);
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(theme.space_1)
+                            .child(
+                                ui::button(
+                                    &theme,
+                                    ("cred-env-reveal", uid),
+                                    ButtonKind::Secondary,
+                                    Some(if is_shown { Icon::EyeOff } else { Icon::Eye }),
+                                    if is_shown { "Hide" } else { "Reveal" },
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if this
+                                            .env_revealed
+                                            .as_ref()
+                                            .is_some_and(|(shown, _)| *shown == id)
+                                        {
+                                            this.env_hide_revealed(cx);
+                                        } else {
+                                            this.env_reveal(id, cx);
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::button(
+                                    &theme,
+                                    ("cred-env-edit", uid),
+                                    ButtonKind::Ghost,
+                                    Some(Icon::Pencil),
+                                    "Edit",
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| this.env_start_edit(id, window, cx),
+                                )),
+                            )
+                            .child(
+                                ui::button(
+                                    &theme,
+                                    ("cred-env-copy", uid),
+                                    ButtonKind::Ghost,
+                                    Some(Icon::Copy),
+                                    "Copy",
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| this.env_copy(id, cx))),
+                            )
+                            .child(if confirming {
+                                ui::button(
+                                    &theme,
+                                    ("cred-env-delete", uid),
+                                    ButtonKind::Danger,
+                                    Some(Icon::Trash),
+                                    "Click again to delete",
+                                )
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.env_delete(id, cx)),
+                                )
+                                .into_any_element()
                             } else {
-                                this.env_reveal(cx);
-                            }
-                        })),
-                    )
-                    .child(
-                        ui::button(
-                            &theme,
-                            "cred-env-edit",
-                            ButtonKind::Ghost,
-                            Some(Icon::Pencil),
-                            "Edit",
-                        )
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.env_start_edit(window, cx)),
-                        ),
-                    )
-                    .child(
-                        ui::button(
-                            &theme,
-                            "cred-env-copy",
-                            ButtonKind::Ghost,
-                            Some(Icon::Copy),
-                            "Copy",
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.env_copy(cx))),
-                    )
-                    .child(if self.env_confirm_delete {
-                        ui::button(
-                            &theme,
-                            "cred-env-delete",
-                            ButtonKind::Danger,
-                            Some(Icon::Trash),
-                            "Click again to delete",
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.env_delete(cx)))
-                        .into_any_element()
-                    } else {
-                        ui::icon_button(&theme, Icon::Trash, "cred-env-delete", theme.text_primary)
-                            .on_click(cx.listener(|this, _, _, cx| this.env_delete(cx)))
-                            .into_any_element()
-                    }),
+                                ui::icon_button(
+                                    &theme,
+                                    Icon::Trash,
+                                    ("cred-env-delete", uid),
+                                    theme.text_primary,
+                                )
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.env_delete(id, cx)),
+                                )
+                                .into_any_element()
+                            }),
+                    ),
             )
             .when_some(shown, |el, value| {
                 el.child(
@@ -1392,7 +1476,8 @@ impl CredentialsPanel {
             .into_any_element()
     }
 
-    fn env_empty_card(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// The list of `.env` blocks and the button that adds another one.
+    fn env_list_card(&self, blocks: &[CredentialMeta], cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
         div()
             .flex()
@@ -1420,31 +1505,42 @@ impl CredentialsPanel {
                     ),
             )
             .child(div().t_small().text_color(theme.text_secondary).child(
-                "Keep this project's environment variables as KEY=value lines in \
-                         one encrypted block. Individual credentials below stay separate.",
+                "Encrypted blocks of KEY=value lines, one per category (for example \
+                 frontend, backend, database). Each block stays hidden until you \
+                 reveal it. Individual credentials below stay separate.",
             ))
+            .when(!blocks.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(blocks.iter().map(|meta| self.env_block_row(meta, cx))),
+                )
+            })
             .child(
                 div().flex().child(
                     ui::button(
                         &theme,
                         "cred-env-add",
-                        ButtonKind::Primary,
+                        if blocks.is_empty() {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Secondary
+                        },
                         Some(Icon::Plus),
-                        "Add .env variables",
+                        "Add .env block",
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.env_start_edit(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.env_start_add(window, cx))),
                 ),
             )
             .into_any_element()
     }
 
-    fn env_section(&self, has_env: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn env_section(&self, blocks: &[CredentialMeta], cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.env_editing {
             self.env_editor_card(cx)
-        } else if has_env {
-            self.env_view_card(cx)
         } else {
-            self.env_empty_card(cx)
+            self.env_list_card(blocks, cx)
         }
     }
 }
@@ -1453,7 +1549,11 @@ impl gpui::Focusable for CredentialsPanel {
     fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
         if self.state.read(cx).vault_unlocked() {
             if self.env_editing {
-                self.env_input.read(cx).focus_handle.clone()
+                if self.env_edit_id.is_some() {
+                    self.env_input.read(cx).focus_handle.clone()
+                } else {
+                    self.env_name_input.read(cx).focus_handle.clone()
+                }
             } else {
                 self.label_input.read(cx).focus_handle.clone()
             }
@@ -1467,7 +1567,7 @@ impl Render for CredentialsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.theme = crate::theme::current(cx);
         let theme = self.theme;
-        let (project, creds, project_name, has_env) = {
+        let (project, creds, env_blocks, project_name) = {
             let state = self.state.read(cx);
             let name = state
                 .selected_project
@@ -1476,10 +1576,10 @@ impl Render for CredentialsPanel {
             let creds = state
                 .credentials
                 .iter()
-                .filter(|c| c.label != ENV_CREDENTIAL_LABEL)
+                .filter(|c| !is_env_block_label(&c.label))
                 .cloned()
                 .collect::<Vec<_>>();
-            (state.selected_project, creds, name, state.has_env_block())
+            (state.selected_project, creds, state.env_blocks(), name)
         };
         // Switching project hides whatever was revealed or edited for the old one.
         if project != self.shown_project {
@@ -1488,12 +1588,15 @@ impl Render for CredentialsPanel {
             self.confirm_delete = None;
             self.epoch += 1;
             self.env_revealed = None;
-            self.env_confirm_delete = false;
+            self.env_confirm_delete = None;
             self.env_editing = false;
-            self.env_input.update(cx, |input, cx| {
-                input.set_text_selected("");
-                cx.notify();
-            });
+            self.env_edit_id = None;
+            for input in [&self.env_name_input, &self.env_input] {
+                input.update(cx, |input, cx| {
+                    input.set_text_selected("");
+                    cx.notify();
+                });
+            }
             self.env_epoch += 1;
         }
         let kind = self.kind;
@@ -1569,7 +1672,7 @@ impl Render for CredentialsPanel {
                                     .child(
                                         "Encrypted with a key made from your PIN, which is not \
                                          stored anywhere. Values are never logged. The .env \
-                                         block is separate from individual credentials. \
+                                         blocks are separate from individual credentials. \
                                          The pencil beside a name edits it in place: name, username, \
                                          host or link, and a new password if you type one. \
                                          Username and host are not encrypted.",
@@ -1591,7 +1694,7 @@ impl Render for CredentialsPanel {
                                 .flex()
                                 .flex_col()
                                 .gap(theme.space_4)
-                                .child(self.env_section(has_env, cx))
+                                .child(self.env_section(&env_blocks, cx))
                                 .child(self.add_form(kind, cx))
                                 .into_any_element()
                         } else {
@@ -1606,7 +1709,7 @@ impl Render for CredentialsPanel {
                             &theme,
                             Icon::Key,
                             "No individual credentials yet",
-                            "Add a single credential above. The .env block is separate.",
+                            "Add a single credential above. The .env blocks are separate.",
                             None,
                         ))
                     })

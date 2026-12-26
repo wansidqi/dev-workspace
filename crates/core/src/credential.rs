@@ -10,8 +10,19 @@ pub const MAX_CREDENTIAL_FIELD_CHARS: usize = 300;
 /// small enough that a paste mistake is refused instead of stored.
 pub const MAX_CREDENTIAL_VALUE_BYTES: usize = 32 * 1024;
 
-/// Label of the reserved credential row that holds a project's `.env` block.
+/// Label of the reserved credential row that holds a project's unnamed
+/// `.env` block.
 pub const ENV_CREDENTIAL_LABEL: &str = ".env";
+
+/// Prefix of the label that holds a named `.env` block (`.env:<name>`).
+/// Labels using it are reserved for vault-managed env blocks.
+pub const ENV_CREDENTIAL_PREFIX: &str = ".env:";
+
+/// Longest name of a named `.env` block, in characters.
+pub const MAX_ENV_BLOCK_NAME_CHARS: usize = 40;
+
+/// Name shown for the unnamed default `.env` block.
+pub const DEFAULT_ENV_BLOCK_NAME: &str = "Default";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialKind {
@@ -93,6 +104,14 @@ pub enum CredentialError {
          letters, digits and underscores"
     )]
     EnvLineInvalidKey(usize),
+    #[error("labels starting with .env are reserved for environment variable blocks")]
+    ReservedLabel,
+    #[error("the .env block name is longer than {MAX_ENV_BLOCK_NAME_CHARS} characters")]
+    EnvNameTooLong,
+    #[error("the .env block name must not contain control characters")]
+    EnvNameControlChar,
+    #[error("the name {DEFAULT_ENV_BLOCK_NAME} is reserved for the unnamed .env block")]
+    EnvNameReserved,
 }
 
 /// Checks a secret before it is stored. The message never includes the value.
@@ -119,7 +138,56 @@ pub fn normalize_credential_label(label: &str) -> Result<String, CredentialError
     if label.chars().count() > MAX_CREDENTIAL_LABEL_CHARS {
         return Err(CredentialError::LabelTooLong);
     }
+    if is_env_block_label(&label) {
+        return Err(CredentialError::ReservedLabel);
+    }
     Ok(label)
+}
+
+/// True when `label` belongs to a `.env` block rather than an ordinary
+/// credential: `.env` itself or `.env:<name>`.
+pub fn is_env_block_label(label: &str) -> bool {
+    label == ENV_CREDENTIAL_LABEL
+        || label
+            .strip_prefix(ENV_CREDENTIAL_PREFIX)
+            .is_some_and(|name| !name.is_empty())
+}
+
+/// Cleans up the name of a `.env` block. Empty or whitespace-only means the
+/// unnamed default block and gives `None`.
+pub fn normalize_env_block_name(name: &str) -> Result<Option<String>, CredentialError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.chars().any(char::is_control) {
+        return Err(CredentialError::EnvNameControlChar);
+    }
+    if name.chars().count() > MAX_ENV_BLOCK_NAME_CHARS {
+        return Err(CredentialError::EnvNameTooLong);
+    }
+    if name.eq_ignore_ascii_case(DEFAULT_ENV_BLOCK_NAME) {
+        return Err(CredentialError::EnvNameReserved);
+    }
+    Ok(Some(name.to_string()))
+}
+
+/// The credential label that stores a `.env` block, given its normalized
+/// name (`None` is the unnamed default block).
+pub fn env_block_label(name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("{ENV_CREDENTIAL_PREFIX}{name}"),
+        None => ENV_CREDENTIAL_LABEL.to_string(),
+    }
+}
+
+/// The display name of a `.env` block label. Ordinary labels are not env
+/// blocks; this still returns the default name for them.
+pub fn env_block_display_name(label: &str) -> String {
+    match label.strip_prefix(ENV_CREDENTIAL_PREFIX) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => DEFAULT_ENV_BLOCK_NAME.to_string(),
+    }
 }
 
 /// True when `key` can name an environment variable: ASCII letters, digits
@@ -194,6 +262,30 @@ impl CredentialMeta {
             project_id,
             label,
             kind,
+            username: String::new(),
+            host: String::new(),
+            created_at: now,
+        })
+    }
+
+    /// Metadata for a vault-managed `.env` block. `name` is `None` for the
+    /// unnamed default block; `Some` names a block such as `frontend`. This is
+    /// the only way to build metadata with a reserved `.env` label.
+    pub fn new_env_block(
+        id: CredentialId,
+        project_id: ProjectId,
+        name: Option<&str>,
+        now: i64,
+    ) -> Result<Self, CredentialError> {
+        let name = match name {
+            Some(name) => normalize_env_block_name(name)?,
+            None => None,
+        };
+        Ok(Self {
+            id,
+            project_id,
+            label: env_block_label(name.as_deref()),
+            kind: CredentialKind::Other,
             username: String::new(),
             host: String::new(),
             created_at: now,
@@ -303,6 +395,46 @@ mod tests {
         );
         assert!(is_valid_env_key("_A1"));
         assert!(!is_valid_env_key(""));
+    }
+
+    #[test]
+    fn env_block_labels_and_names_are_reserved_and_checked() {
+        assert!(is_env_block_label(".env"));
+        assert!(is_env_block_label(".env:frontend"));
+        assert!(!is_env_block_label(".env.backup"));
+        assert!(!is_env_block_label(".env:"));
+        assert_eq!(meta(".env").unwrap_err(), CredentialError::ReservedLabel);
+        assert_eq!(
+            meta(".env:backend").unwrap_err(),
+            CredentialError::ReservedLabel
+        );
+
+        assert_eq!(normalize_env_block_name("  ").unwrap(), None);
+        assert_eq!(
+            normalize_env_block_name("  backend  ").unwrap().as_deref(),
+            Some("backend")
+        );
+        assert_eq!(
+            normalize_env_block_name("a\nb").unwrap_err(),
+            CredentialError::EnvNameControlChar
+        );
+        assert_eq!(
+            normalize_env_block_name(&"x".repeat(MAX_ENV_BLOCK_NAME_CHARS + 1)).unwrap_err(),
+            CredentialError::EnvNameTooLong
+        );
+        assert_eq!(
+            normalize_env_block_name("default").unwrap_err(),
+            CredentialError::EnvNameReserved
+        );
+
+        let id = CredentialId(4);
+        let project = ProjectId(2);
+        let default = CredentialMeta::new_env_block(id, project, None, 7).unwrap();
+        assert_eq!(default.label, ".env");
+        assert_eq!(env_block_display_name(&default.label), "Default");
+        let named = CredentialMeta::new_env_block(id, project, Some(" frontend "), 7).unwrap();
+        assert_eq!(named.label, ".env:frontend");
+        assert_eq!(env_block_display_name(&named.label), "frontend");
     }
 
     #[test]

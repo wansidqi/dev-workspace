@@ -6,7 +6,10 @@
 //! wrapper that wipes it when dropped. Nothing here logs a value.
 
 use super::{now, AppState};
-use devspace_core::{CredentialId, CredentialKind, CredentialMeta, ENV_CREDENTIAL_LABEL};
+use devspace_core::{
+    env_block_display_name, env_block_label, is_env_block_label, normalize_env_block,
+    normalize_env_block_name, CredentialId, CredentialKind, CredentialMeta, DEFAULT_ENV_BLOCK_NAME,
+};
 use devspace_storage::new_id;
 use devspace_storage::{CredentialRepo, Secret, Vault, VaultRecord, VaultRepo};
 
@@ -153,52 +156,118 @@ impl AppState {
         }
     }
 
-    fn env_block_id(&self) -> Option<CredentialId> {
+    /// The selected project's `.env` blocks, in creation order.
+    pub fn env_blocks(&self) -> Vec<CredentialMeta> {
         self.credentials
             .iter()
-            .find(|c| c.label == ENV_CREDENTIAL_LABEL)
+            .filter(|c| is_env_block_label(&c.label))
+            .cloned()
+            .collect()
+    }
+
+    fn env_block_id(&self, id: CredentialId) -> Option<CredentialId> {
+        self.credentials
+            .iter()
+            .find(|c| c.id == id && is_env_block_label(&c.label))
             .map(|c| c.id)
     }
 
-    /// Whether the selected project has a saved `.env` block.
-    pub fn has_env_block(&self) -> bool {
-        self.env_block_id().is_some()
+    /// Refuses a name already used by another `.env` block of the project.
+    fn ensure_env_name_free(
+        &self,
+        name: Option<&str>,
+        except: Option<CredentialId>,
+    ) -> Result<(), String> {
+        let display = name.unwrap_or(DEFAULT_ENV_BLOCK_NAME);
+        let clash = self.credentials.iter().any(|c| {
+            is_env_block_label(&c.label)
+                && Some(c.id) != except
+                && env_block_display_name(&c.label).eq_ignore_ascii_case(display)
+        });
+        if clash {
+            return Err(format!("A .env block named {display} already exists"));
+        }
+        Ok(())
     }
 
-    /// Decrypts the selected project's `.env` block, if one is saved.
-    pub fn reveal_env_block(&mut self) -> Result<Option<Secret<String>>, String> {
-        let Some(id) = self.env_block_id() else {
+    /// Decrypts one `.env` block of the selected project.
+    pub fn reveal_env_block(&mut self, id: CredentialId) -> Result<Option<Secret<String>>, String> {
+        if self.env_block_id(id).is_none() {
             return Ok(None);
-        };
+        }
         self.reveal_credential(id).map(Some)
     }
 
-    /// Encrypts and stores the selected project's `.env` block. An empty or
-    /// whitespace-only block removes it instead.
-    pub fn save_env_block(&mut self, content: &str) -> Result<(), String> {
-        let normalized = devspace_core::normalize_env_block(content).map_err(|e| e.to_string())?;
-        if normalized.trim().is_empty() {
-            return self.delete_env_block();
-        }
-        if let Some(id) = self.env_block_id() {
-            self.replace_credential_value(id, &normalized)
+    /// Encrypts and stores a `.env` block. `editing` is the block being
+    /// changed, or `None` for a new one. An empty block removes the one being
+    /// edited; a new block must have content. An empty `name` is the unnamed
+    /// default block.
+    pub fn save_env_block(
+        &mut self,
+        editing: Option<CredentialId>,
+        name: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        let name = normalize_env_block_name(name).map_err(|e| e.to_string())?;
+        let normalized = normalize_env_block(content).map_err(|e| e.to_string())?;
+        let empty = normalized.trim().is_empty();
+
+        if let Some(id) = editing {
+            if self.env_block_id(id).is_none() {
+                return Err("That .env block no longer exists".into());
+            }
+            if empty {
+                return self.delete_env_block(id);
+            }
+            self.ensure_env_name_free(name.as_deref(), Some(id))?;
+            let label = env_block_label(name.as_deref());
+            let current_label = self
+                .credentials
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.label.clone())
+                .unwrap_or_default();
+            // Replace the value first; the label was validated above.
+            self.replace_credential_value(id, &normalized)?;
+            if label != current_label {
+                match CredentialRepo::update_env_block_label(&self.conn, id, &label) {
+                    Ok(true) => {
+                        if let Some(c) = self.credentials.iter_mut().find(|c| c.id == id) {
+                            c.label = label;
+                            c.kind = CredentialKind::Other;
+                            c.username.clear();
+                            c.host.clear();
+                        }
+                    }
+                    Ok(false) => return Err("That .env block no longer exists".into()),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Ok(())
         } else {
-            self.add_credential(
-                ENV_CREDENTIAL_LABEL,
-                CredentialKind::Other,
-                "",
-                "",
-                &normalized,
-            )
-            .map(|_| ())
+            if empty {
+                return Err("Enter at least one KEY=value line".into());
+            }
+            self.ensure_env_name_free(name.as_deref(), None)?;
+            let project = self
+                .selected_project
+                .ok_or_else(|| "Select a project first".to_string())?;
+            let id = CredentialId(new_id());
+            let meta = CredentialMeta::new_env_block(id, project, name.as_deref(), now())
+                .map_err(|e| e.to_string())?;
+            let vault = self.unlocked()?;
+            CredentialRepo::insert(&self.conn, vault, &meta, &normalized)
+                .map_err(|e| e.to_string())?;
+            self.credentials.push(meta);
+            Ok(())
         }
     }
 
-    /// Deletes the selected project's `.env` block.
-    pub fn delete_env_block(&mut self) -> Result<(), String> {
-        let Some(id) = self.env_block_id() else {
+    /// Deletes one `.env` block of the selected project.
+    pub fn delete_env_block(&mut self, id: CredentialId) -> Result<(), String> {
+        if self.env_block_id(id).is_none() {
             return Ok(());
-        };
+        }
         CredentialRepo::delete(&self.conn, id).map_err(|e| e.to_string())?;
         self.credentials.retain(|c| c.id != id);
         Ok(())
@@ -337,38 +406,43 @@ mod tests {
     #[test]
     fn env_block_round_trip_validation_and_clear() {
         let mut state = state();
-        assert!(!state.has_env_block());
-        assert!(state.reveal_env_block().unwrap().is_none());
+        assert!(state.env_blocks().is_empty());
 
         state
-            .save_env_block("DB_URL=postgres://host/name\r\n\r\nAPI_KEY=abc")
+            .save_env_block(None, "", "DB_URL=postgres://host/name\r\n\r\nAPI_KEY=abc")
             .unwrap();
-        assert!(state.has_env_block());
+        assert!(!state.env_blocks().is_empty());
+        let blocks = state.env_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].label, ".env");
+        let id = blocks[0].id;
         assert_eq!(
-            state.reveal_env_block().unwrap().unwrap().as_str(),
+            state.reveal_env_block(id).unwrap().unwrap().as_str(),
             "DB_URL=postgres://host/name\n\nAPI_KEY=abc"
         );
 
-        // The individual credential accessed from the old view is untouched.
-        let id = state
+        // An individual credential stays separate and untouched.
+        let key = state
             .add_credential("legacy key", CredentialKind::Token, "", "", "old-secret")
             .unwrap();
-        assert_eq!(state.reveal_credential(id).unwrap().as_str(), "old-secret");
-        assert_eq!(
-            state.reveal_env_block().unwrap().unwrap().as_str(),
-            "DB_URL=postgres://host/name\n\nAPI_KEY=abc"
-        );
+        assert_eq!(state.reveal_credential(key).unwrap().as_str(), "old-secret");
+        assert_eq!(state.env_blocks().len(), 1);
+        assert!(state.reveal_env_block(key).unwrap().is_none());
 
-        state.save_env_block("API_KEY=rotated").unwrap();
+        state
+            .save_env_block(Some(id), "", "API_KEY=rotated")
+            .unwrap();
         assert_eq!(
-            state.reveal_env_block().unwrap().unwrap().as_str(),
+            state.reveal_env_block(id).unwrap().unwrap().as_str(),
             "API_KEY=rotated"
         );
         // A broken line is refused and the previous block is untouched.
-        let err = state.save_env_block("NOT_A_PAIR").unwrap_err();
+        let err = state
+            .save_env_block(Some(id), "", "NOT_A_PAIR")
+            .unwrap_err();
         assert!(err.contains("line 1"));
         assert_eq!(
-            state.reveal_env_block().unwrap().unwrap().as_str(),
+            state.reveal_env_block(id).unwrap().unwrap().as_str(),
             "API_KEY=rotated"
         );
 
@@ -376,29 +450,121 @@ mod tests {
         let project = state.selected_project.unwrap();
         state.select_project(project);
         assert_eq!(
-            state.reveal_env_block().unwrap().unwrap().as_str(),
+            state.reveal_env_block(id).unwrap().unwrap().as_str(),
             "API_KEY=rotated"
         );
 
-        // Saving an empty block removes only the .env row.
-        state.save_env_block("  \n").unwrap();
-        assert!(!state.has_env_block());
-        assert!(state.reveal_env_block().unwrap().is_none());
-        assert_eq!(state.reveal_credential(id).unwrap().as_str(), "old-secret");
+        // Saving an empty block removes only that .env row.
+        state.save_env_block(Some(id), "", "  \n").unwrap();
+        assert!(state.env_blocks().is_empty());
+        assert!(state.reveal_env_block(id).unwrap().is_none());
+        assert_eq!(state.reveal_credential(key).unwrap().as_str(), "old-secret");
+    }
+
+    #[test]
+    fn named_env_blocks_round_trip_rename_and_delete() {
+        let mut state = state();
+        state
+            .save_env_block(None, "frontend", "NEXT_PUBLIC_API=http://x")
+            .unwrap();
+        state
+            .save_env_block(None, "backend", "DB_HOST=localhost")
+            .unwrap();
+        state.save_env_block(None, "", "SHARED=1").unwrap();
+        let blocks = state.env_blocks();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].label, ".env:frontend");
+        assert_eq!(blocks[1].label, ".env:backend");
+        assert_eq!(blocks[2].label, ".env");
+        let frontend = blocks[0].id;
+        let backend = blocks[1].id;
+        assert_eq!(
+            state.reveal_env_block(frontend).unwrap().unwrap().as_str(),
+            "NEXT_PUBLIC_API=http://x"
+        );
+        assert_eq!(
+            state.reveal_env_block(backend).unwrap().unwrap().as_str(),
+            "DB_HOST=localhost"
+        );
+
+        // Names are unique per project, ignoring case.
+        let err = state.save_env_block(None, "Frontend", "X=1").unwrap_err();
+        assert!(err.contains("already exists"));
+        assert_eq!(state.env_blocks().len(), 3);
+
+        // Editing can rename a block and replace its content together.
+        state
+            .save_env_block(Some(backend), "api", "DB_HOST=db")
+            .unwrap();
+        let blocks = state.env_blocks();
+        assert_eq!(blocks[1].label, ".env:api");
+        assert_eq!(
+            state.reveal_env_block(backend).unwrap().unwrap().as_str(),
+            "DB_HOST=db"
+        );
+        // Renaming onto an existing name changes neither name nor content.
+        let err = state
+            .save_env_block(Some(backend), "frontend", "X=1")
+            .unwrap_err();
+        assert!(err.contains("already exists"));
+        assert_eq!(state.env_blocks()[1].label, ".env:api");
+        assert_eq!(
+            state.reveal_env_block(backend).unwrap().unwrap().as_str(),
+            "DB_HOST=db"
+        );
+
+        // Survives a reselect (labels reload from the database).
+        let project = state.selected_project.unwrap();
+        state.select_project(project);
+        assert_eq!(state.env_blocks()[1].label, ".env:api");
+
+        // Deleting one leaves the rest.
+        state.delete_env_block(frontend).unwrap();
+        assert_eq!(state.env_blocks().len(), 2);
+        assert!(state.reveal_env_block(frontend).unwrap().is_none());
+        assert_eq!(
+            state.reveal_env_block(backend).unwrap().unwrap().as_str(),
+            "DB_HOST=db"
+        );
     }
 
     #[test]
     fn env_block_is_per_project() {
         let mut state = state();
         let a = state.selected_project.unwrap();
-        state.save_env_block("A=1").unwrap();
+        state.save_env_block(None, "frontend", "A=1").unwrap();
+        let first = state.env_blocks()[0].id;
         state.create_project("Q");
-        assert!(!state.has_env_block());
-        assert!(state.reveal_env_block().unwrap().is_none());
-        state.save_env_block("Q=2").unwrap();
-        assert_eq!(state.reveal_env_block().unwrap().unwrap().as_str(), "Q=2");
+        assert!(state.env_blocks().is_empty());
+        assert!(state.reveal_env_block(first).unwrap().is_none());
+        // The same name can be used in another project.
+        state.save_env_block(None, "frontend", "C=3").unwrap();
+        state.save_env_block(None, "", "Q=2").unwrap();
+        assert_eq!(state.env_blocks().len(), 2);
         state.select_project(a);
-        assert_eq!(state.reveal_env_block().unwrap().unwrap().as_str(), "A=1");
+        assert_eq!(state.env_blocks().len(), 1);
+        assert_eq!(
+            state.reveal_env_block(first).unwrap().unwrap().as_str(),
+            "A=1"
+        );
+    }
+
+    #[test]
+    fn a_normal_credential_cannot_use_an_env_block_label() {
+        let mut state = state();
+        assert!(state
+            .add_credential(".env", CredentialKind::Other, "", "", "x")
+            .is_err());
+        assert!(state
+            .add_credential(".env:frontend", CredentialKind::Other, "", "", "x")
+            .is_err());
+        let key = state
+            .add_credential("key", CredentialKind::Token, "", "", "secret")
+            .unwrap();
+        assert!(state
+            .edit_credential(key, ".env:frontend", CredentialKind::Token, ("", ""), None)
+            .is_err());
+        assert_eq!(state.credentials[0].label, "key");
     }
 
     #[test]

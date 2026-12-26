@@ -1,7 +1,7 @@
 use crate::db::{params, Connection};
 use devspace_core::{
-    normalize_credential_field, normalize_credential_label, validate_credential_value,
-    CredentialId, CredentialKind, CredentialMeta, ProjectId,
+    is_env_block_label, normalize_credential_field, normalize_credential_label,
+    validate_credential_value, CredentialId, CredentialKind, CredentialMeta, ProjectId,
 };
 use zeroize::Zeroizing;
 
@@ -182,6 +182,29 @@ impl CredentialRepo {
             "UPDATE credentials SET label = ?2, kind = ?3, username = ?4, host = ?5
              WHERE id = ?1 AND user_id = ?6",
             params![id.0, label, kind_to_str(kind), username, host, user],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Renames a `.env` block (or turns the unnamed default block into a
+    /// named one) without touching its secret. Only reserved `.env` labels are
+    /// accepted, so an ordinary credential cannot be moved into the env list
+    /// or an env block out of it.
+    pub fn update_env_block_label(
+        conn: &Connection,
+        id: CredentialId,
+        label: &str,
+    ) -> Result<bool, StorageError> {
+        if !is_env_block_label(label) {
+            return Err(StorageError::Domain(anyhow::anyhow!(
+                "not an environment variable block label"
+            )));
+        }
+        let user = conn.user_id()?;
+        let changed = conn.execute(
+            "UPDATE credentials SET label = ?2, kind = 'other', username = '', host = ''
+             WHERE id = ?1 AND user_id = ?3",
+            params![id.0, label, user],
         )?;
         Ok(changed > 0)
     }
@@ -375,6 +398,40 @@ mod tests {
         assert!(CredentialRepo::list_for_project(&conn, ProjectId(1))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn env_block_metadata_and_rename_round_trip() {
+        let (conn, vault) = setup();
+        let env = CredentialMeta::new_env_block(CredentialId(1), ProjectId(1), Some("frontend"), 1)
+            .unwrap();
+        CredentialRepo::insert(&conn, &vault, &env, "A=1").unwrap();
+        assert!(
+            CredentialRepo::update_env_block_label(&conn, CredentialId(1), ".env:web").unwrap()
+        );
+        let listed = CredentialRepo::list_for_project(&conn, ProjectId(1)).unwrap();
+        assert_eq!(listed[0].label, ".env:web");
+        assert_eq!(
+            CredentialRepo::reveal(&conn, &vault, CredentialId(1))
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "A=1"
+        );
+        // An ordinary label is refused so the row stays in the env list.
+        assert!(CredentialRepo::update_env_block_label(&conn, CredentialId(1), "renamed").is_err());
+
+        // A normal metadata edit cannot move a credential into the env list.
+        CredentialRepo::insert(&conn, &vault, &meta(2, 1, "key"), "B=2").unwrap();
+        assert!(CredentialRepo::update_meta(
+            &conn,
+            CredentialId(2),
+            ".env:frontend",
+            CredentialKind::Other,
+            "",
+            ""
+        )
+        .is_err());
     }
 
     #[test]
