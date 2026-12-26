@@ -16,8 +16,8 @@ use devspace_core::{
 };
 use devspace_storage::{Secret, VaultRecord};
 use gpui::{
-    div, prelude::*, px, relative, ClipboardItem, Context, Entity, FocusHandle, SharedString,
-    Window,
+    div, prelude::*, px, relative, ClipboardItem, Context, Entity, FocusHandle, MouseButton,
+    SharedString, Window,
 };
 
 use crate::date::format_date;
@@ -446,6 +446,7 @@ impl CredentialsPanel {
             .update(cx, |input, cx| input.reset(window, cx));
         self.env_rows.clear();
         self.notice = None;
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -501,6 +502,7 @@ impl CredentialsPanel {
                 self.env_revealed = None;
                 self.env_confirm_delete = None;
                 self.env_epoch += 1;
+                window.focus(&self.focus, cx);
                 self.notice = Some((
                     if was_empty {
                         "Environment variables removed".into()
@@ -1341,33 +1343,50 @@ impl CredentialsPanel {
             )
     }
 
-    /// The new-credential form, opened from the header. Two compact rows of
-    /// fields keep it short, and it only appears while adding.
+    /// The new-credential form, shown in a modal over the vault view.
     fn add_form(&self, kind: CredentialKind, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
         div()
+            .id("cred-add-modal")
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(880.0))
+            .max_w(px(720.0))
+            .max_h_full()
+            .overflow_y_scroll()
             .gap(theme.space_3)
-            .p(theme.space_4)
+            .p(theme.space_5)
             .rounded(theme.radius_lg)
-            .bg(theme.surface_raised)
+            .bg(theme.surface_solid)
             .border_1()
-            .border_color(theme.border_light)
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(theme.space_2)
-                    .child(icon(Icon::Plus, 14.0, theme.accent))
                     .child(
                         div()
-                            .t_body()
-                            .t_strong()
-                            .text_color(theme.text_primary)
-                            .child("New credential"),
+                            .flex()
+                            .items_center()
+                            .gap(theme.space_2)
+                            .child(icon(Icon::Plus, 14.0, theme.accent))
+                            .child(
+                                div()
+                                    .t_body()
+                                    .t_strong()
+                                    .text_color(theme.text_primary)
+                                    .child("New credential"),
+                            ),
+                    )
+                    .child(
+                        ui::icon_button(&theme, Icon::X, "cred-add-close", theme.text_primary)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.cancel_add(window, cx)),
+                            ),
                     ),
             )
             .child(
@@ -1635,32 +1654,50 @@ impl CredentialsPanel {
                 .into_any_element()
         };
         div()
+            .id("cred-env-modal")
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(880.0))
+            .max_w(px(820.0))
+            .max_h_full()
+            .overflow_y_scroll()
             .gap(theme.space_3)
-            .p(theme.space_4)
+            .p(theme.space_5)
             .rounded(theme.radius_lg)
-            .bg(theme.surface_raised)
+            .bg(theme.surface_solid)
             .border_1()
-            .border_color(theme.border_light)
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(theme.space_2)
-                    .child(icon(Icon::Pencil, 14.0, theme.accent))
                     .child(
                         div()
-                            .t_body()
-                            .t_strong()
-                            .text_color(theme.text_primary)
-                            .child(if self.env_edit_id.is_some() {
-                                "Edit .env block"
-                            } else {
-                                "Add .env block"
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap(theme.space_2)
+                            .child(icon(Icon::Pencil, 14.0, theme.accent))
+                            .child(
+                                div()
+                                    .t_body()
+                                    .t_strong()
+                                    .text_color(theme.text_primary)
+                                    .child(if self.env_edit_id.is_some() {
+                                        "Edit .env block"
+                                    } else {
+                                        "Add .env block"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        ui::icon_button(&theme, Icon::X, "cred-env-close", theme.text_primary)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.env_cancel_edit(window, cx)),
+                            ),
                     ),
             )
             .child(
@@ -2004,22 +2041,61 @@ impl CredentialsPanel {
     }
 
     fn env_section(&self, blocks: &[CredentialMeta], cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.env_editing {
-            self.env_editor_card(cx)
-        } else {
-            self.env_list_card(blocks, cx)
-        }
+        self.env_list_card(blocks, cx)
     }
 
-    /// The primary group: saved individual credentials, with the add form
-    /// above them only while it is open.
+    /// Wraps a form card in the dimmed, centered modal backdrop. Clicking the
+    /// backdrop outside the card closes the open form.
+    fn modal_overlay(&self, content: gpui::AnyElement, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let backdrop = div()
+            .id("cred-modal-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .p(theme.space_4)
+            .bg(theme.scrim)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.env_editing {
+                        this.env_cancel_edit(window, cx);
+                    } else if this.adding {
+                        this.cancel_add(window, cx);
+                    }
+                }),
+            )
+            .child(crate::motion::enter(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .w_full()
+                    .max_w_full()
+                    .max_h_full()
+                    .child(content),
+                "cred-modal-enter",
+                crate::motion::STANDARD,
+            ));
+        crate::motion::enter_by(backdrop, "cred-modal-fade", crate::motion::FAST, 0.0)
+            .into_any_element()
+    }
+
+    /// The primary group: saved individual credentials. New credentials are
+    /// added from the modal opened by the header button.
     fn credentials_region(
         &self,
         creds: &[CredentialMeta],
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = self.theme;
-        if creds.is_empty() && !self.adding {
+        if creds.is_empty() {
             return ui::empty_state(
                 &theme,
                 Icon::Key,
@@ -2034,7 +2110,6 @@ impl CredentialsPanel {
             .flex_col()
             .w_full()
             .gap(theme.space_4)
-            .when(self.adding, |el| el.child(self.add_form(self.kind, cx)))
             .when(!creds.is_empty(), |el| {
                 el.child(
                     div()
@@ -2192,8 +2267,17 @@ impl Render for CredentialsPanel {
             .on_click(cx.listener(|this, _, window, cx| this.start_add(window, cx)))
             .into_any_element()
         });
+        let kind = self.kind;
+        let modal = if self.env_editing {
+            Some(self.modal_overlay(self.env_editor_card(cx), cx))
+        } else if self.adding {
+            Some(self.modal_overlay(self.add_form(kind, cx), cx))
+        } else {
+            None
+        };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -2272,6 +2356,7 @@ impl Render for CredentialsPanel {
                         })
                     }),
             )
+            .when_some(modal, |el, modal| el.child(modal))
     }
 }
 
