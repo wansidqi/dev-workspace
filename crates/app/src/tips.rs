@@ -229,6 +229,27 @@ pub fn lookup(name: &str) -> Option<(&'static str, Option<&'static str>)> {
         "task-collapse" => Some(("Fold or unfold subtasks", None)),
         "tasks-fold-all" => Some(("Fold or unfold every task with subtasks", None)),
 
+        // ---- Credentials vault ---------------------------------------------
+        "cred-new" => tip(
+            "New credential",
+            "Opens the form to save a password, token or key.",
+        ),
+        "cred-edit" => tip(
+            "Edit credential",
+            "Change its name, username, host or password.",
+        ),
+        "cred-delete" => Some(("Delete credential", None)),
+        "cred-env-add" => tip(
+            "Add .env block",
+            "A named group of KEY=value lines, stored encrypted.",
+        ),
+        "cred-env-edit" => Some(("Edit .env block", None)),
+        "cred-env-copy" => tip(
+            "Copy .env block",
+            "Copies its KEY=value lines; the clipboard clears after 30 seconds.",
+        ),
+        "cred-env-delete" => Some(("Delete .env block", None)),
+
         _ => None,
     }
 }

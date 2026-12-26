@@ -69,6 +69,11 @@ pub struct CredentialsPanel {
     edit_kind: CredentialKind,
     /// Kind given to the credential being added; the chip cycles it.
     kind: CredentialKind,
+    /// The new-credential form is open. Closed by default so the saved list
+    /// stays the focus of the screen.
+    adding: bool,
+    /// Focus for the view itself when no form input owns it.
+    focus: FocusHandle,
     /// Result of the last action: (message, is_error).
     notice: Option<(String, bool)>,
     revealed: Option<Revealed>,
@@ -165,6 +170,18 @@ impl CredentialsPanel {
                 }));
             });
         }
+        // Escape cancels the new-credential form, like the edit rows.
+        for input in [&label_input, &username_input, &host_input, &value_input] {
+            let cancel_me = cx.weak_entity();
+            input.update(cx, |input, _| {
+                input.on_cancel = Some(Box::new(move |window, cx| {
+                    let me = cancel_me.clone();
+                    window.defer(cx, move |window, cx| {
+                        me.update(cx, |this, cx| this.cancel_add(window, cx)).ok();
+                    });
+                }));
+            });
+        }
         // While editing a row, Enter saves and Escape cancels. Both run
         // deferred: the pressed input is mid-update, and saving or cancelling
         // resets it, so the panel must not touch it from inside the handler.
@@ -202,6 +219,8 @@ impl CredentialsPanel {
             edit_value,
             edit_kind: CredentialKind::Password,
             kind: CredentialKind::Password,
+            adding: false,
+            focus: cx.focus_handle(),
             notice: None,
             revealed: None,
             confirm_delete: None,
@@ -602,9 +621,59 @@ impl CredentialsPanel {
         cx.notify();
     }
 
+    /// Clears the new-credential inputs without a window (project switch,
+    /// leaving the view), so no typed secret lingers hidden.
+    fn clear_add_inputs(&mut self, cx: &mut Context<Self>) {
+        for input in [
+            &self.label_input,
+            &self.username_input,
+            &self.host_input,
+            &self.value_input,
+        ] {
+            input.update(cx, |input, cx| {
+                input.set_text_selected("");
+                cx.notify();
+            });
+        }
+    }
+
+    /// Opens the new-credential form with empty inputs and focuses its name.
+    fn start_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.adding = true;
+        self.notice = None;
+        self.confirm_delete = None;
+        self.editing = None;
+        self.clear_add_inputs(cx);
+        self.kind = CredentialKind::Password;
+        let handle = self.label_input.read(cx).focus_handle.clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Closes the new-credential form, discarding what was typed.
+    fn cancel_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.adding {
+            return;
+        }
+        self.adding = false;
+        self.notice = None;
+        for input in [
+            &self.label_input,
+            &self.username_input,
+            &self.host_input,
+            &self.value_input,
+        ] {
+            input.update(cx, |input, cx| input.reset(window, cx));
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     /// Wipes every revealed secret, any pending delete confirmation and the
     /// `.env` editor.
     pub fn hide_secrets(&mut self, cx: &mut Context<Self>) {
+        self.adding = false;
+        self.clear_add_inputs(cx);
         self.revealed = None;
         self.confirm_delete = None;
         self.epoch += 1;
@@ -627,6 +696,7 @@ impl CredentialsPanel {
         self.revealed = None;
         self.confirm_delete = None;
         self.editing = None;
+        self.adding = false;
         self.unlocking = false;
         self.kind = CredentialKind::Password;
         self.edit_kind = CredentialKind::Password;
@@ -680,6 +750,9 @@ impl CredentialsPanel {
                 ] {
                     input.update(cx, |i, cx| i.reset(window, cx));
                 }
+                self.adding = false;
+                self.kind = CredentialKind::Password;
+                window.focus(&self.focus, cx);
                 self.notice = Some(("Saved and encrypted".into(), false));
             }
             Err(message) => self.notice = Some((message, true)),
@@ -770,10 +843,11 @@ impl CredentialsPanel {
         div()
             .flex()
             .flex_col()
-            .max_w(px(720.0))
+            .w_full()
+            .max_w(px(460.0))
             .gap(theme.space_3)
             .p(theme.space_4)
-            .rounded(theme.radius_md)
+            .rounded(theme.radius_lg)
             .bg(theme.surface_raised)
             .border_1()
             .border_color(theme.border_light)
@@ -1158,17 +1232,18 @@ impl CredentialsPanel {
             )
     }
 
-    /// The new-credential form: the same labelled card as editing, with the
-    /// kind as a segmented choice instead of a button that cycles.
+    /// The new-credential form, opened from the header. Two compact rows of
+    /// fields keep it short, and it only appears while adding.
     fn add_form(&self, kind: CredentialKind, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
         div()
             .flex()
             .flex_col()
-            .max_w(px(720.0))
+            .w_full()
+            .max_w(px(880.0))
             .gap(theme.space_3)
             .p(theme.space_4)
-            .rounded(theme.radius_md)
+            .rounded(theme.radius_lg)
             .bg(theme.surface_raised)
             .border_1()
             .border_color(theme.border_light)
@@ -1186,28 +1261,45 @@ impl CredentialsPanel {
                             .child("New credential"),
                     ),
             )
-            .child(self.field("NAME", &self.label_input))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_start()
                     .gap(theme.space_3)
+                    .child(
+                        self.field("NAME", &self.label_input)
+                            .flex_1()
+                            .min_w(px(180.0)),
+                    )
                     .child(
                         self.field("USERNAME", &self.username_input)
                             .flex_1()
-                            .min_w(px(200.0)),
+                            .min_w(px(180.0)),
                     )
                     .child(
                         self.field("HOST OR LINK", &self.host_input)
                             .flex_1()
-                            .min_w(px(200.0)),
+                            .min_w(px(180.0)),
                     ),
             )
-            .child(self.field("PASSWORD OR SECRET", &self.value_input))
-            .child(self.kind_field(kind, false, cx))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(theme.space_3)
+                    .child(
+                        self.field("PASSWORD OR SECRET", &self.value_input)
+                            .flex_1()
+                            .min_w(px(260.0)),
+                    )
+                    .child(self.kind_field(kind, false, cx).flex_none()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(theme.space_2)
                     .child(
@@ -1221,13 +1313,20 @@ impl CredentialsPanel {
                         .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                     )
                     .child(
+                        ui::button(&theme, "cred-cancel", ButtonKind::Ghost, None, "Cancel")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.cancel_add(window, cx)),
+                            ),
+                    )
+                    .child(
                         div()
                             .flex_1()
+                            .min_w(px(160.0))
                             .text_right()
                             .t_small()
                             .t_code()
                             .text_color(theme.text_muted)
-                            .child("Enter next field · Ctrl+S save"),
+                            .child("Enter next field · Ctrl+S save · Esc cancel"),
                     ),
             )
             .into_any_element()
@@ -1342,10 +1441,10 @@ impl CredentialsPanel {
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(720.0))
+            .max_w(px(880.0))
             .gap(theme.space_3)
             .p(theme.space_4)
-            .rounded(theme.radius_md)
+            .rounded(theme.radius_lg)
             .bg(theme.surface_raised)
             .border_1()
             .border_color(theme.border_light)
@@ -1367,11 +1466,17 @@ impl CredentialsPanel {
                             }),
                     ),
             )
-            .child(div().t_small().text_color(theme.text_secondary).child(
-                "Add one row per variable. Leave the name empty for the default \
-                 block. Empty rows are ignored; values are visible while editing \
-                 and encrypted when saved.",
-            ))
+            .child(
+                div()
+                    .max_w(px(760.0))
+                    .t_small()
+                    .text_color(theme.text_secondary)
+                    .child(
+                        "Add one row per variable. Leave the name empty for the default \
+                         block. Empty rows are ignored; values are visible while editing \
+                         and encrypted when saved.",
+                    ),
+            )
             .child(self.field("NAME (OPTIONAL)", &self.env_name_input))
             .child(
                 div()
@@ -1521,7 +1626,7 @@ impl CredentialsPanel {
                     .flex()
                     .items_center()
                     .gap(theme.space_3)
-                    .child(icon(Icon::Key, 15.0, theme.text_muted))
+                    .child(icon(Icon::Terminal, 15.0, theme.text_muted))
                     .child(
                         div()
                             .flex_1()
@@ -1697,39 +1802,65 @@ impl CredentialsPanel {
             .into_any_element()
     }
 
-    /// The list of `.env` blocks and the button that adds another one.
+    /// The list of `.env` blocks and the button that adds another one. Sits
+    /// below the individual credentials as the vault's secondary group.
     fn env_list_card(&self, blocks: &[CredentialMeta], cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
         div()
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(720.0))
             .gap(theme.space_3)
             .p(theme.space_4)
-            .rounded(theme.radius_md)
+            .rounded(theme.radius_lg)
             .bg(theme.surface_raised)
             .border_1()
             .border_color(theme.border_light)
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap(theme.space_2)
-                    .child(icon(Icon::Key, 15.0, theme.accent))
                     .child(
                         div()
-                            .t_body()
-                            .t_strong()
-                            .text_color(theme.text_primary)
-                            .child("Environment variables (.env)"),
+                            .flex()
+                            .items_center()
+                            .gap(theme.space_2)
+                            .child(icon(Icon::Terminal, 15.0, theme.accent))
+                            .child(
+                                div()
+                                    .t_body()
+                                    .t_strong()
+                                    .text_color(theme.text_primary)
+                                    .child("Environment variables (.env)"),
+                            ),
+                    )
+                    .child(
+                        ui::button(
+                            &theme,
+                            "cred-env-add",
+                            ButtonKind::Secondary,
+                            Some(Icon::Plus),
+                            "Add .env block",
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.env_start_add(window, cx)),
+                        ),
                     ),
             )
-            .child(div().t_small().text_color(theme.text_secondary).child(
-                "Encrypted blocks of KEY=value lines, one per category (for example \
-                 frontend, backend, database). Each block stays hidden until you \
-                 reveal it. Individual credentials below stay separate.",
-            ))
+            .child(
+                div()
+                    .max_w(px(760.0))
+                    .t_small()
+                    .text_color(theme.text_secondary)
+                    .child(
+                        "Encrypted blocks of KEY=value lines, one per category (for example \
+                         frontend, backend, database). Each block stays hidden until you \
+                         reveal it. Individual credentials above stay separate.",
+                    ),
+            )
             .when(!blocks.is_empty(), |el| {
                 el.child(
                     div()
@@ -1738,22 +1869,6 @@ impl CredentialsPanel {
                         .children(blocks.iter().map(|meta| self.env_block_row(meta, cx))),
                 )
             })
-            .child(
-                div().flex().child(
-                    ui::button(
-                        &theme,
-                        "cred-env-add",
-                        if blocks.is_empty() {
-                            ButtonKind::Primary
-                        } else {
-                            ButtonKind::Secondary
-                        },
-                        Some(Icon::Plus),
-                        "Add .env block",
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.env_start_add(window, cx))),
-                ),
-            )
             .into_any_element()
     }
 
@@ -1763,6 +1878,104 @@ impl CredentialsPanel {
         } else {
             self.env_list_card(blocks, cx)
         }
+    }
+
+    /// The primary group: saved individual credentials, with the add form
+    /// above them only while it is open.
+    fn credentials_region(
+        &self,
+        creds: &[CredentialMeta],
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme;
+        if creds.is_empty() && !self.adding {
+            return ui::empty_state(
+                &theme,
+                Icon::Key,
+                "No individual credentials yet",
+                "Press New credential to add a password, token or key. The .env blocks are stored separately.",
+                None,
+            )
+            .into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(theme.space_4)
+            .when(self.adding, |el| el.child(self.add_form(self.kind, cx)))
+            .when(!creds.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space_2)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme.space_2)
+                                .px(theme.space_2)
+                                .child(icon(Icon::Key, 15.0, theme.accent))
+                                .child(
+                                    div()
+                                        .t_body()
+                                        .t_strong()
+                                        .text_color(theme.text_primary)
+                                        .child("Individual credentials"),
+                                )
+                                .child(
+                                    div()
+                                        .t_small()
+                                        .t_code()
+                                        .text_color(theme.text_muted)
+                                        .child(creds.len().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .border_t_1()
+                                .border_color(theme.border_subtle)
+                                .children(creds.iter().map(|meta| self.row(meta, cx))),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Encryption and editing notes, kept quiet at the foot of the view.
+    fn security_note(&self) -> gpui::AnyElement {
+        let theme = self.theme;
+        div()
+            .flex()
+            .items_start()
+            .gap(theme.space_3)
+            .px(theme.space_2)
+            .py(theme.space_2)
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .child(icon(Icon::Lock, 14.0, theme.text_muted)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .max_w(px(860.0))
+                    .t_small()
+                    .text_color(theme.text_secondary)
+                    .child(
+                        "Encrypted with a key made from your PIN, which is not \
+                         stored anywhere. Values are never logged. The .env \
+                         blocks are separate from individual credentials. \
+                         The pencil beside a name edits it in place: name, username, \
+                         host or link, and a new password if you type one. \
+                         Username and host are not encrypted.",
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -1778,8 +1991,10 @@ impl gpui::Focusable for CredentialsPanel {
                 } else {
                     self.env_name_input.read(cx).focus_handle.clone()
                 }
-            } else {
+            } else if self.adding {
                 self.label_input.read(cx).focus_handle.clone()
+            } else {
+                self.focus.clone()
             }
         } else {
             self.pin_input.read(cx).focus_handle.clone()
@@ -1811,6 +2026,9 @@ impl Render for CredentialsPanel {
             self.revealed = None;
             self.confirm_delete = None;
             self.epoch += 1;
+            self.adding = false;
+            self.clear_add_inputs(cx);
+            self.kind = CredentialKind::Password;
             self.env_revealed = None;
             self.env_confirm_delete = None;
             self.env_editing = false;
@@ -1822,10 +2040,20 @@ impl Render for CredentialsPanel {
             self.env_rows.clear();
             self.env_epoch += 1;
         }
-        let kind = self.kind;
         let unlocked = self.state.read(cx).vault_unlocked();
         // Only looked up while locked, to word the form.
         let choosing = !unlocked && matches!(self.state.read(cx).vault_record(), Ok(None));
+        let new_credential = (unlocked && project.is_some() && !self.adding).then(|| {
+            ui::button(
+                &theme,
+                "cred-new",
+                ButtonKind::Primary,
+                Some(Icon::Plus),
+                "New credential",
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.start_add(window, cx)))
+            .into_any_element()
+        });
 
         div()
             .flex()
@@ -1833,8 +2061,9 @@ impl Render for CredentialsPanel {
             .flex_1()
             .h_full()
             .min_w(px(0.0))
+            .track_focus(&self.focus)
             // Ctrl+S (Cmd+S) saves what is being edited, or the new credential.
-            // Escape is handled by the rename input itself.
+            // Escape is handled by the form inputs themselves.
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key != "s" || !event.keystroke.modifiers.secondary() {
                     return;
@@ -1843,8 +2072,10 @@ impl Render for CredentialsPanel {
                     this.env_save(window, cx);
                 } else if this.editing.is_some() {
                     this.save_edit(window, cx);
-                } else {
+                } else if this.adding {
                     this.save(window, cx);
+                } else {
+                    return;
                 }
                 cx.stop_propagation();
             }))
@@ -1862,7 +2093,7 @@ impl Render for CredentialsPanel {
                         }))
                         .into_any_element(),
                 ),
-                None,
+                new_credential,
             ))
             .child(
                 div()
@@ -1871,37 +2102,13 @@ impl Render for CredentialsPanel {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
-                    .gap(theme.space_4)
+                    .gap(theme.space_5)
                     .px(theme.space_6)
-                    .py(theme.space_4)
+                    .py(theme.space_5)
                     .overflow_y_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(theme.space_3)
-                            .p(theme.space_3)
-                            .rounded(theme.radius_md)
-                            .bg(theme.surface_sunken)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .child(div().mt(px(2.0)).child(icon(Icon::Lock, 15.0, theme.accent)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .t_small()
-                                    .text_color(theme.text_secondary)
-                                    .child(
-                                        "Encrypted with a key made from your PIN, which is not \
-                                         stored anywhere. Values are never logged. The .env \
-                                         blocks are separate from individual credentials. \
-                                         The pencil beside a name edits it in place: name, username, \
-                                         host or link, and a new password if you type one. \
-                                         Username and host are not encrypted.",
-                                    ),
-                            ),
-                    )
+                    .when_some(self.notice.clone(), |el, (message, is_error)| {
+                        el.child(ui::notice(&theme, message, is_error))
+                    })
                     .when(project.is_none(), |el| {
                         el.child(ui::empty_state(
                             &theme,
@@ -1916,35 +2123,16 @@ impl Render for CredentialsPanel {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(theme.space_4)
+                                .w_full()
+                                .gap(theme.space_5)
+                                .child(self.credentials_region(&creds, cx))
                                 .child(self.env_section(&env_blocks, cx))
-                                .child(self.add_form(kind, cx))
+                                .child(self.security_note())
                                 .into_any_element()
                         } else {
                             self.unlock_form(choosing, cx)
                         })
-                    })
-                    .when_some(self.notice.clone(), |el, (message, is_error)| {
-                        el.child(ui::notice(&theme, message, is_error))
-                    })
-                    .when(unlocked && project.is_some() && creds.is_empty(), |el| {
-                        el.child(ui::empty_state(
-                            &theme,
-                            Icon::Key,
-                            "No individual credentials yet",
-                            "Add a single credential above. The .env blocks are separate.",
-                            None,
-                        ))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .border_t_1()
-                            .border_color(theme.border_subtle)
-                            .when(creds.is_empty(), |d| d.border_t_0())
-                            .children(creds.iter().map(|meta| self.row(meta, cx))),
-                    ),
+                    }),
             )
     }
 }

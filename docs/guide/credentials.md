@@ -18,7 +18,7 @@ The vault keeps a project's passwords, tokens and keys, encrypted. Open it from 
 
 ## Using it
 
-- **Add.** Enter a label, choose the kind, optionally a username and a host, then the secret. The secret box shows one `*` per character and cannot be copied from.
+- **Add.** Press **New credential** at the top right to open a short form. Enter a label, optionally a username and a host, then the secret, and choose the kind. The secret box shows one `*` per character and cannot be copied from. Press **Save credential** (or `Ctrl+S`); **Cancel** (or `Esc`) closes the form without saving.
 - **Reveal.** Shows the value. It hides again by itself after 15 seconds, when you switch project and when you leave the view.
 - **Copy.** Puts the value on the clipboard. The clipboard is cleared after 30 seconds if it still holds the secret.
 - **Edit.** Change the label, username or host in place. To replace the secret, type the new value in the secret box and press **Replace**; an empty box keeps the old one.
@@ -26,7 +26,7 @@ The vault keeps a project's passwords, tokens and keys, encrypted. Open it from 
 
 ## Environment variables (.env)
 
-The vault keeps several named `.env` blocks per project, each stored as its own encrypted entry. Use one per group, for example `frontend`, `backend` and `database`. There is also an unnamed default block. Blocks sit above the individual-credential form and stay separate from it.
+The vault keeps several named `.env` blocks per project, each stored as its own encrypted entry. Use one per group, for example `frontend`, `backend` and `database`. There is also an unnamed default block. Blocks sit below the individual-credentials list and stay separate from it; press **Add .env block** in their header to create one.
 
 - **Add.** Press **Add .env block**, type a name (leave it empty for the default block), then fill one row per variable with a key and a value field. Press **Add variable** for another row and the trash button to remove one. Empty rows are ignored; a row without a key or with an invalid variable name is rejected, with the row number shown. Names are trimmed, unique per project ignoring case, up to 40 characters, and the name `Default` is kept for the unnamed block. Press **Save** (or `Ctrl+S`); **Cancel** (or `Esc`) discards the edit. A new block needs at least one row. Comments from an older text block are not kept when saved from the row editor.
 - **Reveal.** Each block has its own Reveal / Hide and shows one row per variable. Each row has a copy button for its value alone. It hides again by itself after 15 seconds, when you switch project and when you leave the view.
