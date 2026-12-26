@@ -28,16 +28,10 @@ The vault keeps a project's passwords, tokens and keys, encrypted. Open it from 
 
 The vault keeps several named `.env` blocks per project, each stored as its own encrypted entry. Use one per group, for example `frontend`, `backend` and `database`. There is also an unnamed default block. Blocks sit above the individual-credential form and stay separate from it.
 
-- **Add.** Press **Add .env block**, type a name (leave it empty for the default block) and write one `KEY=value` pair per line:
-  ```env
-  DB_HOST=localhost
-  DB_PASSWORD=hunter2
-  API_KEY=sk-live-xxxx
-  ```
-  Lines starting with `#` are comments and blank lines are ignored. An optional `export ` prefix is allowed. A line without `=` or with an invalid variable name is rejected, with the line number shown. Names are trimmed, unique per project ignoring case, up to 40 characters, and the name `Default` is kept for the unnamed block. Press **Save** (or `Ctrl+S`); **Cancel** (or `Esc`) discards the edit. A new block needs at least one line.
-- **Reveal.** Each block has its own Reveal / Hide and shows the whole block for that group. It hides again by itself after 15 seconds, when you switch project and when you leave the view.
-- **Copy.** Copies that block's whole contents to the clipboard. The clipboard is cleared after 30 seconds if it still holds the block.
-- **Edit.** Opens the block with its name and decrypted values, so you can rename it and change its lines. Saving an empty block removes it.
+- **Add.** Press **Add .env block**, type a name (leave it empty for the default block), then fill one row per variable with a key and a value field. Press **Add variable** for another row and the trash button to remove one. Empty rows are ignored; a row without a key or with an invalid variable name is rejected, with the row number shown. Names are trimmed, unique per project ignoring case, up to 40 characters, and the name `Default` is kept for the unnamed block. Press **Save** (or `Ctrl+S`); **Cancel** (or `Esc`) discards the edit. A new block needs at least one row. Comments from an older text block are not kept when saved from the row editor.
+- **Reveal.** Each block has its own Reveal / Hide and shows one row per variable. Each row has a copy button for its value alone. It hides again by itself after 15 seconds, when you switch project and when you leave the view.
+- **Copy.** The row's **Copy** button copies that block's whole contents in `KEY=value` lines to the clipboard. The clipboard is cleared after 30 seconds if it still holds the secret.
+- **Edit.** Opens the block with its name and decrypted rows, so you can rename it and change or remove rows. Saving a block with no rows removes it.
 - **Delete.** Click the trash button once, then confirm with the second click.
 
 ## Good to know

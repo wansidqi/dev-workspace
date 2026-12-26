@@ -40,6 +40,12 @@ struct Revealed {
     value: Secret<String>,
 }
 
+/// One key/value row in the `.env` editor.
+struct EnvRow {
+    key_input: Entity<TextInput>,
+    value_input: Entity<TextInput>,
+}
+
 pub struct CredentialsPanel {
     state: Entity<AppState>,
     theme: GlassTheme,
@@ -75,8 +81,8 @@ pub struct CredentialsPanel {
     epoch: u64,
     /// The name of the `.env` block being added or edited.
     env_name_input: Entity<TextInput>,
-    /// The `.env` block's contents while adding or editing it.
-    env_input: Entity<TextInput>,
+    /// The key/value rows of the `.env` block while adding or editing it.
+    env_rows: Vec<EnvRow>,
     /// The `.env` block being edited; `None` while adding a new one.
     env_edit_id: Option<CredentialId>,
     /// The `.env` editor is open.
@@ -128,15 +134,8 @@ impl CredentialsPanel {
         let edit_value = plain(cx, "New password (empty keeps the current one)");
         edit_value.update(cx, |input, _| input.masked = true);
         let env_name_input = plain(cx, "Name, e.g. frontend (empty for default)");
-        let env_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "KEY=value", theme);
-            input.multiline = true;
-            input.min_rows = 6;
-            input.keep_on_confirm = true;
-            input
-        });
         let cancel_me = cx.weak_entity();
-        env_input.update(cx, |input, _| {
+        env_name_input.update(cx, |input, _| {
             input.on_cancel = Some(Box::new(move |window, cx| {
                 let me = cancel_me.clone();
                 window.defer(cx, move |window, cx| {
@@ -209,7 +208,7 @@ impl CredentialsPanel {
             editing: None,
             epoch: 0,
             env_name_input,
-            env_input,
+            env_rows: Vec::new(),
             env_edit_id: None,
             env_editing: false,
             env_revealed: None,
@@ -218,6 +217,63 @@ impl CredentialsPanel {
             shown_project: None,
             on_close: None,
         }
+    }
+
+    /// A fresh key/value row for the `.env` editor.
+    fn new_env_row(theme: GlassTheme, cx: &mut Context<Self>) -> EnvRow {
+        let text_input = |cx: &mut Context<Self>, placeholder: &'static str| {
+            cx.new(|cx| {
+                let mut input = TextInput::new(cx, placeholder, theme);
+                input.keep_on_confirm = true;
+                input
+            })
+        };
+        let key_input = text_input(cx, "KEY");
+        let value_input = text_input(cx, "value");
+        let value_handle = value_input.read(cx).focus_handle.clone();
+        key_input.update(cx, |input, _| {
+            input.on_confirm = Some(Box::new(move |_text, window, cx| {
+                window.focus(&value_handle, cx);
+            }));
+        });
+        let me = cx.weak_entity();
+        for input in [&key_input, &value_input] {
+            let me = me.clone();
+            input.update(cx, |input, _| {
+                input.on_cancel = Some(Box::new(move |window, cx| {
+                    let me = me.clone();
+                    window.defer(cx, move |window, cx| {
+                        me.update(cx, |this, cx| this.env_cancel_edit(window, cx))
+                            .ok();
+                    });
+                }));
+            });
+        }
+        EnvRow {
+            key_input,
+            value_input,
+        }
+    }
+
+    /// Appends an empty row to the `.env` editor and focuses its key field.
+    fn env_add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let row = Self::new_env_row(self.theme, cx);
+        let handle = row.key_input.read(cx).focus_handle.clone();
+        self.env_rows.push(row);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Removes one row from the `.env` editor, keeping at least one row.
+    fn env_remove_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.env_rows.len() {
+            self.env_rows.remove(index);
+        }
+        if self.env_rows.is_empty() {
+            let row = Self::new_env_row(self.theme, cx);
+            self.env_rows.push(row);
+        }
+        cx.notify();
     }
 
     /// Opens the `.env` editor for a new block.
@@ -230,8 +286,8 @@ impl CredentialsPanel {
         self.env_epoch += 1;
         self.env_name_input
             .update(cx, |input, _| input.set_text_selected(""));
-        self.env_input
-            .update(cx, |input, _| input.set_text_selected(""));
+        self.env_rows.clear();
+        self.env_rows.push(Self::new_env_row(self.theme, cx));
         let handle = self.env_name_input.read(cx).focus_handle.clone();
         window.focus(&handle, cx);
         cx.notify();
@@ -254,14 +310,24 @@ impl CredentialsPanel {
                 self.env_edit_id = Some(id);
                 self.env_name_input
                     .update(cx, |input, _| input.set_text_selected(name));
-                self.env_input
-                    .update(cx, |input, _| input.set_text_at_end(existing.to_string()));
+                self.env_rows.clear();
+                for (key, value) in devspace_core::env_block_rows(existing.as_str()) {
+                    let row = Self::new_env_row(self.theme, cx);
+                    row.key_input
+                        .update(cx, |input, _| input.set_text_selected(key));
+                    row.value_input
+                        .update(cx, |input, _| input.set_text_at_end(value));
+                    self.env_rows.push(row);
+                }
+                if self.env_rows.is_empty() {
+                    self.env_rows.push(Self::new_env_row(self.theme, cx));
+                }
                 self.env_editing = true;
                 self.env_revealed = None;
                 self.env_confirm_delete = None;
                 self.notice = None;
                 self.env_epoch += 1;
-                let handle = self.env_input.read(cx).focus_handle.clone();
+                let handle = self.env_rows[0].key_input.read(cx).focus_handle.clone();
                 window.focus(&handle, cx);
             }
             Ok(None) => {
@@ -275,16 +341,33 @@ impl CredentialsPanel {
     fn env_cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.env_editing = false;
         self.env_edit_id = None;
-        for input in [&self.env_name_input, &self.env_input] {
-            input.update(cx, |input, cx| input.reset(window, cx));
-        }
+        self.env_name_input
+            .update(cx, |input, cx| input.reset(window, cx));
+        self.env_rows.clear();
         self.notice = None;
         cx.notify();
     }
 
     fn env_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.env_name_input.read(cx).content.to_string();
-        let content = self.env_input.read(cx).content.to_string();
+        let rows: Vec<(String, String)> = self
+            .env_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.key_input.read(cx).content.to_string(),
+                    row.value_input.read(cx).content.to_string(),
+                )
+            })
+            .collect();
+        let content = match devspace_core::format_env_block_rows(&rows) {
+            Ok(content) => content,
+            Err(e) => {
+                self.notice = Some((e.to_string(), true));
+                cx.notify();
+                return;
+            }
+        };
         let editing = self.env_edit_id;
         let was_empty = content.trim().is_empty();
         let result = self.state.update(cx, |state, cx| {
@@ -296,9 +379,9 @@ impl CredentialsPanel {
             Ok(()) => {
                 self.env_editing = false;
                 self.env_edit_id = None;
-                for input in [&self.env_name_input, &self.env_input] {
-                    input.update(cx, |input, cx| input.reset(window, cx));
-                }
+                self.env_name_input
+                    .update(cx, |input, cx| input.reset(window, cx));
+                self.env_rows.clear();
                 self.env_revealed = None;
                 self.env_confirm_delete = None;
                 self.env_epoch += 1;
@@ -350,34 +433,45 @@ impl CredentialsPanel {
         cx.notify();
     }
 
+    /// Copies secret text to the clipboard and clears it after the timeout if
+    /// it is still what the clipboard holds.
+    fn copy_secret(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.notice = Some((
+            format!(
+                "Copied; the clipboard clears in {}s",
+                CLIPBOARD_FOR.as_secs()
+            ),
+            false,
+        ));
+        cx.spawn(async move |_this, cx| {
+            cx.background_executor().timer(CLIPBOARD_FOR).await;
+            cx.update(|cx| {
+                // Only clear what we put there, not something copied since.
+                let still_ours = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_some_and(|current| current == text);
+                if still_ours {
+                    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Copies one revealed `.env` value.
+    fn env_copy_value(&mut self, value: String, cx: &mut Context<Self>) {
+        self.env_confirm_delete = None;
+        self.copy_secret(value, cx);
+        cx.notify();
+    }
+
     fn env_copy(&mut self, id: CredentialId, cx: &mut Context<Self>) {
         self.env_confirm_delete = None;
         let result = self.state.update(cx, |state, _| state.reveal_env_block(id));
         match result {
-            Ok(Some(value)) => {
-                let text = value.to_string();
-                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                self.notice = Some((
-                    format!(
-                        "Copied; the clipboard clears in {}s",
-                        CLIPBOARD_FOR.as_secs()
-                    ),
-                    false,
-                ));
-                cx.spawn(async move |_this, cx| {
-                    cx.background_executor().timer(CLIPBOARD_FOR).await;
-                    cx.update(|cx| {
-                        let still_ours = cx
-                            .read_from_clipboard()
-                            .and_then(|item| item.text())
-                            .is_some_and(|current| current == text);
-                        if still_ours {
-                            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                        }
-                    });
-                })
-                .detach();
-            }
+            Ok(Some(value)) => self.copy_secret(value.to_string(), cx),
             Ok(None) => {
                 self.notice = Some(("That .env block no longer exists".into(), true));
             }
@@ -403,12 +497,11 @@ impl CredentialsPanel {
                 if self.env_edit_id == Some(id) {
                     self.env_editing = false;
                     self.env_edit_id = None;
-                    for input in [&self.env_name_input, &self.env_input] {
-                        input.update(cx, |input, cx| {
-                            input.set_text_selected("");
-                            cx.notify();
-                        });
-                    }
+                    self.env_name_input.update(cx, |input, cx| {
+                        input.set_text_selected("");
+                        cx.notify();
+                    });
+                    self.env_rows.clear();
                 }
                 if self
                     .env_revealed
@@ -519,12 +612,11 @@ impl CredentialsPanel {
         self.env_confirm_delete = None;
         self.env_editing = false;
         self.env_edit_id = None;
-        for input in [&self.env_name_input, &self.env_input] {
-            input.update(cx, |input, cx| {
-                input.set_text_selected("");
-                cx.notify();
-            });
-        }
+        self.env_name_input.update(cx, |input, cx| {
+            input.set_text_selected("");
+            cx.notify();
+        });
+        self.env_rows.clear();
         self.env_epoch += 1;
         cx.notify();
     }
@@ -558,10 +650,10 @@ impl CredentialsPanel {
             &self.edit_host,
             &self.edit_value,
             &self.env_name_input,
-            &self.env_input,
         ] {
             input.update(cx, |input, cx| input.reset(window, cx));
         }
+        self.env_rows.clear();
         cx.notify();
     }
 
@@ -757,31 +849,7 @@ impl CredentialsPanel {
             .state
             .update(cx, |state, _| state.reveal_credential(id));
         match result {
-            Ok(value) => {
-                let text = value.to_string();
-                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                self.notice = Some((
-                    format!(
-                        "Copied; the clipboard clears in {}s",
-                        CLIPBOARD_FOR.as_secs()
-                    ),
-                    false,
-                ));
-                cx.spawn(async move |_this, cx| {
-                    cx.background_executor().timer(CLIPBOARD_FOR).await;
-                    cx.update(|cx| {
-                        // Only clear what we put there, not something copied since.
-                        let still_ours = cx
-                            .read_from_clipboard()
-                            .and_then(|item| item.text())
-                            .is_some_and(|current| current == text);
-                        if still_ours {
-                            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                        }
-                    });
-                })
-                .detach();
-            }
+            Ok(value) => self.copy_secret(value.to_string(), cx),
             Err(message) => self.notice = Some((message, true)),
         }
         cx.notify();
@@ -1300,14 +1368,95 @@ impl CredentialsPanel {
                     ),
             )
             .child(div().t_small().text_color(theme.text_secondary).child(
-                "One KEY=value per line. Lines starting with # are comments. Leave \
-                 the name empty for the default block. Values are visible while \
-                 editing and encrypted when saved.",
+                "Add one row per variable. Leave the name empty for the default \
+                 block. Empty rows are ignored; values are visible while editing \
+                 and encrypted when saved.",
             ))
             .child(self.field("NAME (OPTIONAL)", &self.env_name_input))
             .child(
-                self.field("ENVIRONMENT VARIABLES (.env)", &self.env_input)
-                    .t_code(),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space_2)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(theme.space_1)
+                            .child(
+                                div()
+                                    .t_micro()
+                                    .t_code()
+                                    .text_color(theme.text_muted)
+                                    .child("VARIABLES (.env)"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme.space_2)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .t_micro()
+                                            .t_code()
+                                            .text_color(theme.text_muted)
+                                            .child("KEY"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .t_micro()
+                                            .t_code()
+                                            .text_color(theme.text_muted)
+                                            .child("VALUE"),
+                                    )
+                                    .child(div().w(px(28.0))),
+                            )
+                            .children(self.env_rows.iter().enumerate().map(|(ix, row)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme.space_2)
+                                    .child(
+                                        div().flex_1().min_w(px(0.0)).child(row.key_input.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(row.value_input.clone()),
+                                    )
+                                    .child(if self.env_rows.len() > 1 {
+                                        ui::icon_button(
+                                            &theme,
+                                            Icon::Trash,
+                                            ("cred-env-remove-row", ix as u64),
+                                            theme.text_primary,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.env_remove_row(ix, cx)
+                                        }))
+                                        .into_any_element()
+                                    } else {
+                                        div().w(px(28.0)).into_any_element()
+                                    })
+                            })),
+                    )
+                    .child(
+                        div().flex().child(
+                            ui::button(
+                                &theme,
+                                "cred-env-add-row",
+                                ButtonKind::Secondary,
+                                Some(Icon::Plus),
+                                "Add variable",
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.env_add_row(window, cx)),
+                            ),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -1353,7 +1502,11 @@ impl CredentialsPanel {
             .env_revealed
             .as_ref()
             .filter(|(shown, _)| *shown == id)
-            .map(|(_, value)| SharedString::from(value.to_string()));
+            .map(|(_, value)| {
+                let raw = value.to_string();
+                let rows = devspace_core::env_block_rows(&raw);
+                (rows, raw)
+            });
         let is_shown = shown.is_some();
         let confirming = self.env_confirm_delete == Some(id);
         div()
@@ -1455,23 +1608,91 @@ impl CredentialsPanel {
                             }),
                     ),
             )
-            .when_some(shown, |el, value| {
-                el.child(
-                    div()
-                        .w_full()
-                        .px(theme.space_3)
-                        .py(theme.space_2)
-                        .rounded(theme.radius_md)
-                        .bg(theme.surface_sunken)
-                        .border_1()
-                        .border_color(theme.border_light)
-                        .font_family(CODE_FONT)
-                        .t_body()
-                        .text_color(theme.text_primary)
-                        .line_height(relative(1.5))
-                        .whitespace_normal()
-                        .child(value),
-                )
+            .when_some(shown, |el, (rows, raw)| {
+                if rows.is_empty() {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(theme.space_3)
+                            .py(theme.space_2)
+                            .rounded(theme.radius_md)
+                            .bg(theme.surface_sunken)
+                            .border_1()
+                            .border_color(theme.border_light)
+                            .font_family(CODE_FONT)
+                            .t_body()
+                            .text_color(theme.text_primary)
+                            .line_height(relative(1.5))
+                            .whitespace_normal()
+                            .child(SharedString::from(raw)),
+                    )
+                } else {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(theme.space_1)
+                            .w_full()
+                            .px(theme.space_3)
+                            .py(theme.space_2)
+                            .rounded(theme.radius_md)
+                            .bg(theme.surface_sunken)
+                            .border_1()
+                            .border_color(theme.border_light)
+                            .children(rows.into_iter().enumerate().map(|(ix, (key, value))| {
+                                let copy_id = gpui::ElementId::Name(
+                                    format!("cred-env-copy-value-{uid}-{ix}").into(),
+                                );
+                                let value_for_copy = value.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme.space_2)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .items_baseline()
+                                            .gap(theme.space_2)
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .max_w(px(200.0))
+                                                    .truncate()
+                                                    .t_code()
+                                                    .t_small()
+                                                    .text_color(theme.text_muted)
+                                                    .child(SharedString::from(key)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .font_family(CODE_FONT)
+                                                    .t_small()
+                                                    .text_color(theme.text_primary)
+                                                    .whitespace_normal()
+                                                    .child(SharedString::from(value)),
+                                            ),
+                                    )
+                                    .child(
+                                        ui::icon_button(
+                                            &theme,
+                                            Icon::Copy,
+                                            copy_id,
+                                            theme.text_primary,
+                                        )
+                                        .flex_none()
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.env_copy_value(value_for_copy.clone(), cx)
+                                            }),
+                                        ),
+                                    )
+                            })),
+                    )
+                }
             })
             .into_any_element()
     }
@@ -1550,7 +1771,10 @@ impl gpui::Focusable for CredentialsPanel {
         if self.state.read(cx).vault_unlocked() {
             if self.env_editing {
                 if self.env_edit_id.is_some() {
-                    self.env_input.read(cx).focus_handle.clone()
+                    self.env_rows
+                        .first()
+                        .map(|row| row.key_input.read(cx).focus_handle.clone())
+                        .unwrap_or_else(|| self.env_name_input.read(cx).focus_handle.clone())
                 } else {
                     self.env_name_input.read(cx).focus_handle.clone()
                 }
@@ -1591,12 +1815,11 @@ impl Render for CredentialsPanel {
             self.env_confirm_delete = None;
             self.env_editing = false;
             self.env_edit_id = None;
-            for input in [&self.env_name_input, &self.env_input] {
-                input.update(cx, |input, cx| {
-                    input.set_text_selected("");
-                    cx.notify();
-                });
-            }
+            self.env_name_input.update(cx, |input, cx| {
+                input.set_text_selected("");
+                cx.notify();
+            });
+            self.env_rows.clear();
             self.env_epoch += 1;
         }
         let kind = self.kind;

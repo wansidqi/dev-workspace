@@ -112,6 +112,15 @@ pub enum CredentialError {
     EnvNameControlChar,
     #[error("the name {DEFAULT_ENV_BLOCK_NAME} is reserved for the unnamed .env block")]
     EnvNameReserved,
+    #[error("row {0}: enter a variable name")]
+    EnvRowMissingKey(usize),
+    #[error(
+        "row {0}: variable name must start with a letter or underscore and contain only \
+         letters, digits and underscores"
+    )]
+    EnvRowInvalidKey(usize),
+    #[error("row {0}: value must be a single line without NUL characters")]
+    EnvRowInvalidValue(usize),
 }
 
 /// Checks a secret before it is stored. The message never includes the value.
@@ -230,6 +239,54 @@ pub fn normalize_env_block(text: &str) -> Result<String, CredentialError> {
         }
     }
     Ok(normalized)
+}
+
+/// Splits a saved `.env` block into `(key, value)` rows for the structured
+/// editor. Blank lines, comments and lines that are not assignments are
+/// skipped, and an `export ` prefix is dropped.
+pub fn env_block_rows(text: &str) -> Vec<(String, String)> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut rows = Vec::new();
+    for raw in normalized.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let assignment = match line.strip_prefix("export") {
+            Some(rest) if rest.chars().next().is_some_and(char::is_whitespace) => rest.trim_start(),
+            _ => line,
+        };
+        let Some((key, value)) = assignment.split_once('=') else {
+            continue;
+        };
+        rows.push((key.trim().to_string(), value.to_string()));
+    }
+    rows
+}
+
+/// Builds a `.env` block from structured editor rows, skipping rows whose key
+/// and value are both empty. Errors name the row the user sees (1-based).
+pub fn format_env_block_rows(rows: &[(String, String)]) -> Result<String, CredentialError> {
+    let mut lines = Vec::new();
+    for (index, (key, value)) in rows.iter().enumerate() {
+        let row = index + 1;
+        let key = key.trim();
+        if key.is_empty() && value.is_empty() {
+            continue;
+        }
+        if key.is_empty() {
+            return Err(CredentialError::EnvRowMissingKey(row));
+        }
+        if !is_valid_env_key(key) {
+            return Err(CredentialError::EnvRowInvalidKey(row));
+        }
+        if value.contains(['\n', '\r', '\0']) {
+            return Err(CredentialError::EnvRowInvalidValue(row));
+        }
+        lines.push(format!("{key}={value}"));
+    }
+    let block = lines.join("\n");
+    normalize_env_block(&block)
 }
 
 /// Trims an optional username or host. Empty is allowed; `name` only words
@@ -395,6 +452,51 @@ mod tests {
         );
         assert!(is_valid_env_key("_A1"));
         assert!(!is_valid_env_key(""));
+    }
+
+    #[test]
+    fn env_rows_parse_and_format_with_row_errors() {
+        assert_eq!(
+            env_block_rows("# comment\nexport A=1\n\nB=two=three\nC=\n"),
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "two=three".to_string()),
+                ("C".to_string(), String::new()),
+            ]
+        );
+        assert_eq!(
+            env_block_rows("A=1\r\nB=2"),
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "2".to_string())
+            ]
+        );
+
+        let rows = vec![
+            (" A ".to_string(), "1".to_string()),
+            (String::new(), String::new()),
+            ("B".to_string(), "two=three".to_string()),
+        ];
+        assert_eq!(format_env_block_rows(&rows).unwrap(), "A=1\nB=two=three");
+
+        let bad_key = vec![
+            ("A".to_string(), "1".to_string()),
+            (String::new(), "orphan".to_string()),
+        ];
+        assert_eq!(
+            format_env_block_rows(&bad_key).unwrap_err(),
+            CredentialError::EnvRowMissingKey(2)
+        );
+        let invalid_key = vec![("BAD KEY".to_string(), "1".to_string())];
+        assert_eq!(
+            format_env_block_rows(&invalid_key).unwrap_err(),
+            CredentialError::EnvRowInvalidKey(1)
+        );
+        let multiline = vec![("A".to_string(), "one\ntwo".to_string())];
+        assert_eq!(
+            format_env_block_rows(&multiline).unwrap_err(),
+            CredentialError::EnvRowInvalidValue(1)
+        );
     }
 
     #[test]
