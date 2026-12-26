@@ -86,6 +86,10 @@ pub struct CredentialsPanel {
     epoch: u64,
     /// The name of the `.env` block being added or edited.
     env_name_input: Entity<TextInput>,
+    /// The `.env` block as multiline `KEY=value` text in bulk mode.
+    env_bulk_input: Entity<TextInput>,
+    /// True when the `.env` editor is in bulk text mode instead of rows.
+    env_bulk: bool,
     /// The key/value rows of the `.env` block while adding or editing it.
     env_rows: Vec<EnvRow>,
     /// The `.env` block being edited; `None` while adding a new one.
@@ -141,6 +145,23 @@ impl CredentialsPanel {
         let env_name_input = plain(cx, "Name, e.g. frontend (empty for default)");
         let cancel_me = cx.weak_entity();
         env_name_input.update(cx, |input, _| {
+            input.on_cancel = Some(Box::new(move |window, cx| {
+                let me = cancel_me.clone();
+                window.defer(cx, move |window, cx| {
+                    me.update(cx, |this, cx| this.env_cancel_edit(window, cx))
+                        .ok();
+                });
+            }));
+        });
+        let env_bulk_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "KEY=value", theme);
+            input.multiline = true;
+            input.min_rows = 6;
+            input.keep_on_confirm = true;
+            input
+        });
+        let cancel_me = cx.weak_entity();
+        env_bulk_input.update(cx, |input, _| {
             input.on_cancel = Some(Box::new(move |window, cx| {
                 let me = cancel_me.clone();
                 window.defer(cx, move |window, cx| {
@@ -227,6 +248,8 @@ impl CredentialsPanel {
             editing: None,
             epoch: 0,
             env_name_input,
+            env_bulk_input,
+            env_bulk: false,
             env_rows: Vec::new(),
             env_edit_id: None,
             env_editing: false,
@@ -295,16 +318,69 @@ impl CredentialsPanel {
         cx.notify();
     }
 
+    /// Switches the `.env` editor between key/value rows and bulk text.
+    fn env_switch_mode(&mut self, bulk: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.env_bulk == bulk {
+            return;
+        }
+        if bulk {
+            let mut lines = Vec::new();
+            for row in &self.env_rows {
+                let key = row.key_input.read(cx).content.trim().to_string();
+                let value = row.value_input.read(cx).content.to_string();
+                if key.is_empty() && value.is_empty() {
+                    continue;
+                }
+                lines.push(format!("{key}={value}"));
+            }
+            self.env_bulk_input
+                .update(cx, |input, _| input.set_text_at_end(lines.join("\n")));
+            self.env_bulk = true;
+            let handle = self.env_bulk_input.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+        } else {
+            let text = self.env_bulk_input.read(cx).content.to_string();
+            let normalized = match devspace_core::normalize_env_block(&text) {
+                Ok(text) => text,
+                Err(e) => {
+                    self.notice = Some((e.to_string(), true));
+                    cx.notify();
+                    return;
+                }
+            };
+            self.env_bulk = false;
+            self.env_rows.clear();
+            for (key, value) in devspace_core::env_block_rows(&normalized) {
+                let row = Self::new_env_row(self.theme, cx);
+                row.key_input
+                    .update(cx, |input, _| input.set_text_selected(key));
+                row.value_input
+                    .update(cx, |input, _| input.set_text_at_end(value));
+                self.env_rows.push(row);
+            }
+            if self.env_rows.is_empty() {
+                self.env_rows.push(Self::new_env_row(self.theme, cx));
+            }
+            self.notice = None;
+            let handle = self.env_rows[0].key_input.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
     /// Opens the `.env` editor for a new block.
     fn env_start_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.env_edit_id = None;
         self.env_editing = true;
+        self.env_bulk = false;
         self.env_revealed = None;
         self.env_confirm_delete = None;
         self.notice = None;
         self.env_epoch += 1;
         self.env_name_input
             .update(cx, |input, _| input.set_text_selected(""));
+        self.env_bulk_input
+            .update(cx, |input, cx| input.reset(window, cx));
         self.env_rows.clear();
         self.env_rows.push(Self::new_env_row(self.theme, cx));
         let handle = self.env_name_input.read(cx).focus_handle.clone();
@@ -327,8 +403,11 @@ impl CredentialsPanel {
                     .unwrap_or("")
                     .to_string();
                 self.env_edit_id = Some(id);
+                self.env_bulk = false;
                 self.env_name_input
                     .update(cx, |input, _| input.set_text_selected(name));
+                self.env_bulk_input
+                    .update(cx, |input, _| input.set_text_at_end(existing.to_string()));
                 self.env_rows.clear();
                 for (key, value) in devspace_core::env_block_rows(existing.as_str()) {
                     let row = Self::new_env_row(self.theme, cx);
@@ -360,7 +439,10 @@ impl CredentialsPanel {
     fn env_cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.env_editing = false;
         self.env_edit_id = None;
+        self.env_bulk = false;
         self.env_name_input
+            .update(cx, |input, cx| input.reset(window, cx));
+        self.env_bulk_input
             .update(cx, |input, cx| input.reset(window, cx));
         self.env_rows.clear();
         self.notice = None;
@@ -369,22 +451,34 @@ impl CredentialsPanel {
 
     fn env_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.env_name_input.read(cx).content.to_string();
-        let rows: Vec<(String, String)> = self
-            .env_rows
-            .iter()
-            .map(|row| {
-                (
-                    row.key_input.read(cx).content.to_string(),
-                    row.value_input.read(cx).content.to_string(),
-                )
-            })
-            .collect();
-        let content = match devspace_core::format_env_block_rows(&rows) {
-            Ok(content) => content,
-            Err(e) => {
-                self.notice = Some((e.to_string(), true));
-                cx.notify();
-                return;
+        let content = if self.env_bulk {
+            let text = self.env_bulk_input.read(cx).content.to_string();
+            match devspace_core::normalize_env_block(&text) {
+                Ok(text) => text,
+                Err(e) => {
+                    self.notice = Some((e.to_string(), true));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            let rows: Vec<(String, String)> = self
+                .env_rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.key_input.read(cx).content.to_string(),
+                        row.value_input.read(cx).content.to_string(),
+                    )
+                })
+                .collect();
+            match devspace_core::format_env_block_rows(&rows) {
+                Ok(content) => content,
+                Err(e) => {
+                    self.notice = Some((e.to_string(), true));
+                    cx.notify();
+                    return;
+                }
             }
         };
         let editing = self.env_edit_id;
@@ -398,7 +492,10 @@ impl CredentialsPanel {
             Ok(()) => {
                 self.env_editing = false;
                 self.env_edit_id = None;
+                self.env_bulk = false;
                 self.env_name_input
+                    .update(cx, |input, cx| input.reset(window, cx));
+                self.env_bulk_input
                     .update(cx, |input, cx| input.reset(window, cx));
                 self.env_rows.clear();
                 self.env_revealed = None;
@@ -516,7 +613,12 @@ impl CredentialsPanel {
                 if self.env_edit_id == Some(id) {
                     self.env_editing = false;
                     self.env_edit_id = None;
+                    self.env_bulk = false;
                     self.env_name_input.update(cx, |input, cx| {
+                        input.set_text_selected("");
+                        cx.notify();
+                    });
+                    self.env_bulk_input.update(cx, |input, cx| {
                         input.set_text_selected("");
                         cx.notify();
                     });
@@ -681,7 +783,12 @@ impl CredentialsPanel {
         self.env_confirm_delete = None;
         self.env_editing = false;
         self.env_edit_id = None;
+        self.env_bulk = false;
         self.env_name_input.update(cx, |input, cx| {
+            input.set_text_selected("");
+            cx.notify();
+        });
+        self.env_bulk_input.update(cx, |input, cx| {
             input.set_text_selected("");
             cx.notify();
         });
@@ -707,6 +814,7 @@ impl CredentialsPanel {
         self.env_confirm_delete = None;
         self.env_editing = false;
         self.env_edit_id = None;
+        self.env_bulk = false;
         self.env_epoch += 1;
         for input in [
             &self.label_input,
@@ -720,6 +828,7 @@ impl CredentialsPanel {
             &self.edit_host,
             &self.edit_value,
             &self.env_name_input,
+            &self.env_bulk_input,
         ] {
             input.update(cx, |input, cx| input.reset(window, cx));
         }
@@ -1437,6 +1546,94 @@ impl CredentialsPanel {
 impl CredentialsPanel {
     fn env_editor_card(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
+        let mode_toggle = ui::segmented(&theme).children([
+            ui::segment(
+                &theme,
+                ("cred-env-mode", 0u64),
+                "One by one",
+                !self.env_bulk,
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.env_switch_mode(false, window, cx))),
+            ui::segment(&theme, ("cred-env-mode", 1u64), "Bulk text", self.env_bulk).on_click(
+                cx.listener(|this, _, window, cx| this.env_switch_mode(true, window, cx)),
+            ),
+        ]);
+        let hint = if self.env_bulk {
+            "Paste or type KEY=value lines, one per line. Lines starting with # are \
+             comments. Leave the name empty for the default block."
+        } else {
+            "Add one row per variable. Leave the name empty for the default block. \
+             Empty rows are ignored; values are visible while editing and encrypted \
+             when saved."
+        };
+        let variables = if self.env_bulk {
+            self.field("ENVIRONMENT VARIABLES (.env)", &self.env_bulk_input)
+                .t_code()
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme.space_2)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme.space_2)
+                        .child(
+                            div()
+                                .flex_1()
+                                .t_micro()
+                                .t_code()
+                                .text_color(theme.text_muted)
+                                .child("KEY"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .t_micro()
+                                .t_code()
+                                .text_color(theme.text_muted)
+                                .child("VALUE"),
+                        )
+                        .child(div().w(px(28.0))),
+                )
+                .children(self.env_rows.iter().enumerate().map(|(ix, row)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme.space_2)
+                        .child(div().flex_1().min_w(px(0.0)).child(row.key_input.clone()))
+                        .child(div().flex_1().min_w(px(0.0)).child(row.value_input.clone()))
+                        .child(if self.env_rows.len() > 1 {
+                            ui::icon_button(
+                                &theme,
+                                Icon::Trash,
+                                ("cred-env-remove-row", ix as u64),
+                                theme.text_primary,
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.env_remove_row(ix, cx)),
+                            )
+                            .into_any_element()
+                        } else {
+                            div().w(px(28.0)).into_any_element()
+                        })
+                }))
+                .child(
+                    div().flex().child(
+                        ui::button(
+                            &theme,
+                            "cred-env-add-row",
+                            ButtonKind::Secondary,
+                            Some(Icon::Plus),
+                            "Add variable",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.env_add_row(window, cx))),
+                    ),
+                )
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_col()
@@ -1471,11 +1668,7 @@ impl CredentialsPanel {
                     .max_w(px(760.0))
                     .t_small()
                     .text_color(theme.text_secondary)
-                    .child(
-                        "Add one row per variable. Leave the name empty for the default \
-                         block. Empty rows are ignored; values are visible while editing \
-                         and encrypted when saved.",
-                    ),
+                    .child(hint),
             )
             .child(self.field("NAME (OPTIONAL)", &self.env_name_input))
             .child(
@@ -1486,8 +1679,10 @@ impl CredentialsPanel {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(theme.space_1)
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme.space_2)
                             .child(
                                 div()
                                     .t_micro()
@@ -1495,73 +1690,9 @@ impl CredentialsPanel {
                                     .text_color(theme.text_muted)
                                     .child("VARIABLES (.env)"),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme.space_2)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .t_micro()
-                                            .t_code()
-                                            .text_color(theme.text_muted)
-                                            .child("KEY"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .t_micro()
-                                            .t_code()
-                                            .text_color(theme.text_muted)
-                                            .child("VALUE"),
-                                    )
-                                    .child(div().w(px(28.0))),
-                            )
-                            .children(self.env_rows.iter().enumerate().map(|(ix, row)| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(theme.space_2)
-                                    .child(
-                                        div().flex_1().min_w(px(0.0)).child(row.key_input.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .child(row.value_input.clone()),
-                                    )
-                                    .child(if self.env_rows.len() > 1 {
-                                        ui::icon_button(
-                                            &theme,
-                                            Icon::Trash,
-                                            ("cred-env-remove-row", ix as u64),
-                                            theme.text_primary,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.env_remove_row(ix, cx)
-                                        }))
-                                        .into_any_element()
-                                    } else {
-                                        div().w(px(28.0)).into_any_element()
-                                    })
-                            })),
+                            .child(mode_toggle),
                     )
-                    .child(
-                        div().flex().child(
-                            ui::button(
-                                &theme,
-                                "cred-env-add-row",
-                                ButtonKind::Secondary,
-                                Some(Icon::Plus),
-                                "Add variable",
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.env_add_row(window, cx)),
-                            ),
-                        ),
-                    ),
+                    .child(variables),
             )
             .child(
                 div()
@@ -1983,7 +2114,9 @@ impl gpui::Focusable for CredentialsPanel {
     fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
         if self.state.read(cx).vault_unlocked() {
             if self.env_editing {
-                if self.env_edit_id.is_some() {
+                if self.env_bulk {
+                    self.env_bulk_input.read(cx).focus_handle.clone()
+                } else if self.env_edit_id.is_some() {
                     self.env_rows
                         .first()
                         .map(|row| row.key_input.read(cx).focus_handle.clone())
@@ -2033,7 +2166,12 @@ impl Render for CredentialsPanel {
             self.env_confirm_delete = None;
             self.env_editing = false;
             self.env_edit_id = None;
+            self.env_bulk = false;
             self.env_name_input.update(cx, |input, cx| {
+                input.set_text_selected("");
+                cx.notify();
+            });
+            self.env_bulk_input.update(cx, |input, cx| {
                 input.set_text_selected("");
                 cx.notify();
             });
