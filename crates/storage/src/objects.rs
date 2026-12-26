@@ -61,6 +61,9 @@ pub struct ApiConfig {
     /// only uploads, deletes and bucket checks use the API above.
     pub read_endpoint: Option<String>,
     pub bucket: String,
+    /// Prefix prepended to every object key, for example `devspace` so keys
+    /// live under `documents/devspace/...`. Empty means no prefix.
+    pub key_prefix: String,
     pub api_key: Zeroizing<String>,
 }
 
@@ -85,6 +88,7 @@ pub struct ApiObjectStore {
     base: String,
     read_base: Option<String>,
     bucket: String,
+    key_prefix: String,
     api_key: Zeroizing<String>,
     agent: ureq::Agent,
 }
@@ -124,10 +128,19 @@ impl ApiObjectStore {
                 "no object storage API key configured".into(),
             ));
         }
+        let key_prefix = config
+            .key_prefix
+            .trim()
+            .trim_matches('/')
+            .to_owned();
+        if !key_prefix.is_empty() {
+            check_key(&key_prefix)?;
+        }
         Ok(Self {
             base,
             read_base,
             bucket,
+            key_prefix,
             api_key: config.api_key,
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(10))
@@ -141,12 +154,20 @@ impl ApiObjectStore {
         Zeroizing::new(format!("Bearer {}", self.api_key.as_str()))
     }
 
+    fn prefixed_key(&self, key: &str) -> String {
+        if self.key_prefix.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{}/{}", self.key_prefix, key)
+        }
+    }
+
     fn object_url(&self, key: &str) -> String {
         format!(
             "{}/api/v1/buckets/{}/objects/{}",
             self.base,
             encode_component(&self.bucket),
-            encode_component(key)
+            encode_component(&self.prefixed_key(key))
         )
     }
 
@@ -154,7 +175,8 @@ impl ApiObjectStore {
     /// A cache-busting query keeps reloads from seeing an earlier version of
     /// an object whose key was overwritten in place.
     fn read_url(&self, base: &str, key: &str) -> String {
-        let path = key
+        let path = self
+            .prefixed_key(key)
             .split('/')
             .map(encode_component)
             .collect::<Vec<_>>()
@@ -438,16 +460,20 @@ mod tests {
         let config = || ApiConfig {
             endpoint: "http://127.0.0.1:3001/".into(),
             read_endpoint: Some("https://s3.sidqi.me/".into()),
-            bucket: "devspace".into(),
+            bucket: "documents".into(),
+            key_prefix: "devspace".into(),
             api_key: Zeroizing::new("test-api-key-1234".into()),
         };
         let store = ApiObjectStore::new(config()).unwrap();
         assert_eq!(
             store.object_url("projects/1/notes/a.md"),
-            "http://127.0.0.1:3001/api/v1/buckets/devspace/objects/projects%2F1%2Fnotes%2Fa.md"
+            "http://127.0.0.1:3001/api/v1/buckets/documents/objects/devspace%2Fprojects%2F1%2Fnotes%2Fa.md"
         );
         let read = store.read_url(store.read_base.as_deref().unwrap(), "projects/1/notes/a.md");
-        assert!(read.starts_with("https://s3.sidqi.me/devspace/projects/1/notes/a.md?devspace="));
+        assert!(read.starts_with("https://s3.sidqi.me/documents/devspace/projects/1/notes/a.md?devspace="));
+        let mut bad = config();
+        bad.key_prefix = "../escape".into();
+        assert!(ApiObjectStore::new(bad).is_err());
         let mut bad = config();
         bad.bucket = "bad bucket".into();
         assert!(ApiObjectStore::new(bad).is_err());
@@ -473,10 +499,12 @@ mod tests {
         };
         let bucket = std::env::var("DEVSPACE_TEST_OBJECT_API_BUCKET")
             .unwrap_or_else(|_| "devspace-test".into());
+        let key_prefix = std::env::var("DEVSPACE_TEST_OBJECT_API_KEY_PREFIX").unwrap_or_default();
         let store = ApiObjectStore::new(ApiConfig {
             endpoint,
             read_endpoint: None,
             bucket,
+            key_prefix,
             api_key: Zeroizing::new(key),
         })
         .unwrap();
@@ -487,6 +515,7 @@ mod tests {
             endpoint: store.base.clone(),
             read_endpoint: None,
             bucket: store.bucket.clone(),
+            key_prefix: store.key_prefix.clone(),
             api_key: Zeroizing::new("wrong-api-key-1234".into()),
         })
         .unwrap()

@@ -159,10 +159,14 @@ impl Storage {
                 .or_else(|| lookup(&text, "s3_api_endpoint"))
                 .unwrap_or_else(|| endpoint.clone());
             let read_endpoint = (api_endpoint != endpoint).then(|| endpoint.clone());
+            let key_prefix = lookup(&env, "s3_key_prefix")
+                .or_else(|| lookup(&text, "s3_key_prefix"))
+                .unwrap_or_default();
             let store = ApiObjectStore::new(ApiConfig {
                 endpoint: api_endpoint,
                 read_endpoint,
                 bucket: value("s3_bucket")?,
+                key_prefix,
                 api_key,
             })?;
             store.ensure_bucket()?;
