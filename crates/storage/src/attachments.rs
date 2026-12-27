@@ -73,6 +73,23 @@ impl AttachmentRepo {
         Ok(rows)
     }
 
+    /// Every attachment in a project together with its stored size in bytes,
+    /// oldest first. The API sends the size; desktop views do not need it.
+    pub fn list_for_project_with_sizes(
+        conn: &Connection,
+        project: ProjectId,
+    ) -> Result<Vec<(Attachment, u64)>, StorageError> {
+        let user = conn.user_id()?;
+        let rows = conn.query(
+            &format!(
+                "SELECT {COLUMNS}, size_bytes FROM attachments WHERE project_id = ?1 AND user_id = ?2 ORDER BY created_at, id"
+            ),
+            params![project.0, user],
+            |row| Ok((from_row(row)?, row.get::<u64>(6)?)),
+        )?;
+        Ok(rows)
+    }
+
     pub fn list_for_task(conn: &Connection, task: TaskId) -> Result<Vec<Attachment>, StorageError> {
         let user = conn.user_id()?;
         let rows = conn.query(
@@ -192,6 +209,18 @@ mod tests {
         let left = AttachmentRepo::list_for_project(&conn, ProjectId(1)).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].task_id, None);
+    }
+
+    #[test]
+    fn list_with_sizes_reports_stored_size_bytes() {
+        let conn = setup();
+        let a = attachment(1, 1, Some(1), false);
+        AttachmentRepo::insert(&conn, &a, 2048).unwrap();
+        AttachmentRepo::insert(&conn, &attachment(2, 2, None, false), 10).unwrap();
+        let listed = AttachmentRepo::list_for_project_with_sizes(&conn, ProjectId(1)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, a);
+        assert_eq!(listed[0].1, 2048);
     }
 
     #[test]

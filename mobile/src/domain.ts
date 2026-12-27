@@ -189,12 +189,12 @@ export function isLaunchRisky(fileName: string): boolean {
   return RISKY_EXTENSIONS.has(name.slice(dot + 1).toLowerCase())
 }
 
-/** Ids for locally created rows. Desktop uses time-ordered new_id() so several
- * machines sharing one database never collide; the API accepts client ids. */
-export function newId(prefix: string): Id {
-  const time = Date.now().toString(36)
-  const rand = Math.floor(Math.random() * 0xffffff).toString(36)
-  return `${prefix}_${time}${rand}`
+/** Ids for locally created rows, sent to the sync server as strings and
+ * stored there as MySQL BIGINTs. Kept as decimal digits within JS's safe
+ * integer range (Date.now() * 1000 is ~1.8e15) so parsing never loses
+ * precision; the random suffix keeps same-millisecond rows apart. */
+export function newId(): Id {
+  return String(Date.now() * 1000 + Math.floor(Math.random() * 1000))
 }
 
 export function nowSeconds(): number {

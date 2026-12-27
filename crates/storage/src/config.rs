@@ -45,6 +45,55 @@ fn lookup(text: &str, key: &str) -> Option<String> {
         .rfind(|v| !v.is_empty())
 }
 
+/// Settings of the HTTP API server (`devspace-server`): where it listens,
+/// which account its token acts as, and the token itself. Read from the same
+/// `storage.txt` / `.env` / keychain files as the storage settings.
+pub struct HttpConfig {
+    /// Socket address to listen on. Defaults to `127.0.0.1:8787`; use
+    /// `0.0.0.0:8787` to accept connections from the local network.
+    pub bind: String,
+    /// Email or Google subject id of the account the token acts as.
+    pub user: String,
+    /// Static bearer token clients send as `Authorization: Bearer <token>`.
+    pub token: Zeroizing<String>,
+}
+
+impl HttpConfig {
+    /// Reads the server settings from `root`. Missing keys fail with a
+    /// message naming them; a token is never included in an error.
+    pub fn load(root: &Path) -> Result<Self, StorageError> {
+        let text = std::fs::read_to_string(root.join(SETTINGS_FILE))?;
+        let env = Zeroizing::new(match std::fs::read_to_string(root.join(ENV_FILE)) {
+            Ok(env) => env,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        });
+        let bind = lookup(&env, "api_bind")
+            .or_else(|| lookup(&text, "api_bind"))
+            .unwrap_or_else(|| "127.0.0.1:8787".to_owned());
+        let user = lookup(&env, "api_user")
+            .or_else(|| lookup(&text, "api_user"))
+            .ok_or_else(|| {
+                failure(
+                    "storage.txt has no `api_user`: set it to the email or Google subject id \
+                     of the account the API token acts as",
+                )
+            })?;
+        let token = lookup(&env, "api_token")
+            .or_else(|| lookup(&text, "api_token"))
+            .filter(|v| !v.trim().is_empty())
+            .map(Zeroizing::new)
+            .or_else(|| optional_secret("api_token"))
+            .ok_or_else(|| {
+                failure(
+                    "no `api_token`: set it in .env or storage.txt, or store it in the OS \
+                     keychain (service devspace, account api_token)",
+                )
+            })?;
+        Ok(Self { bind, user, token })
+    }
+}
+
 /// Everything needed to open connections, shared with background tasks.
 #[derive(Clone)]
 pub struct Storage {
@@ -355,6 +404,39 @@ pub fn scratch_connection() -> Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_config_reads_bind_user_and_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "devspace-http-cfg-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("storage.txt"),
+            "mysql_host=127.0.0.1\napi_user=me@example.com\napi_token=test-token\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".env"), "API_BIND=0.0.0.0:9999\n").unwrap();
+        let cfg = HttpConfig::load(&dir).unwrap();
+        assert_eq!(cfg.bind, "0.0.0.0:9999");
+        assert_eq!(cfg.user, "me@example.com");
+        assert_eq!(cfg.token.as_str(), "test-token");
+
+        std::fs::write(dir.join(".env"), "").unwrap();
+        let cfg = HttpConfig::load(&dir).unwrap();
+        assert_eq!(cfg.bind, "127.0.0.1:8787", "default bind");
+
+        std::fs::write(dir.join("storage.txt"), "mysql_host=127.0.0.1\n").unwrap();
+        let err = HttpConfig::load(&dir)
+            .err()
+            .expect("missing api_user must fail")
+            .to_string();
+        assert!(err.contains("api_user"), "{err}");
+        assert!(!err.contains("test-token"), "no token in errors");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn tls_is_dropped_only_for_this_machine_or_when_asked() {

@@ -31,54 +31,78 @@ on a seeded workspace stored on-device in MMKV (`src/demo.ts`, `src/store.tsx`).
 Everything works offline: create projects/tasks/notes, cycle statuses, edit
 descriptions, search. "Reset demo data" in Settings restores the sample.
 
-**Connected mode.** Set a server base URL (and optional bearer token) in
-Settings → Server connection. The app fetches the whole workspace cache,
-then pushes local changes best-effort; failures surface in Settings
-(`syncError`). There is no offline queue or conflict resolution yet —
-last write wins, same as two desktop machines editing one note.
+**Connected mode.** Set the server base URL and the access token in
+Settings → Server connection. The server is `crates/server` (`cargo run -p
+devspace-server`), which exposes the same MySQL 8 database and object storage
+the desktop app uses — see "Running the server" below. Connecting fetches
+the whole workspace cache, then pushes local changes best-effort; failures
+surface in Settings (`syncError`). There is no offline queue or conflict
+resolution yet — last write wins, same as two desktop machines editing one
+note.
 
-> There is **no sync server in this repo today**: the desktop app talks to
-> MySQL + object storage directly. Connected mode needs a small server that
-> implements the contract below against that same database. Until then every
-> screen works against the local store, which is also how the UI is verified.
+## Running the server
 
-## Sync API contract
+```sh
+# once: desktop data dir already has storage.txt / .env, and you have signed
+# in once in the desktop app so a users row exists
+cargo run -p devspace-server
+```
 
-Base URL from Settings. JSON bodies.
-`Authorization: Bearer <token>` when a token is set. **All ids are strings**
-(desktop ids are MySQL `BIGINT`s; JSON numbers lose precision past 2^53).
-Writes accept the client-generated id (desktop `new_id()` exists so several
-machines can mint ids without colliding).
+Server settings live beside the desktop settings in the data directory:
+
+- `api_bind` — listen address, default `127.0.0.1:8787`. Use `0.0.0.0:8787`
+  to reach it from your phone on the same network.
+- `api_user` — email or Google subject id of the account the token acts as.
+- `api_token` — the static bearer token clients send. Set it in `.env` (or
+  `storage.txt`), or store it in the OS keychain (service `devspace`, account
+  `api_token`). Every request is scoped to that account's `user_id`.
+
+The server runs migrations on start, logs only method/path/status (never
+headers, tokens, PINs or secret values), and requires `Authorization: Bearer
+<token>` on every route except `GET /health`.
+
+## Sync API (implemented in `crates/server`)
+
+Base URL from Settings. JSON bodies. `Authorization: Bearer <token>` on every
+route except `/health`. **All ids are strings** (desktop ids are MySQL
+`BIGINT`s; JSON numbers lose precision past 2^53); the mobile app generates
+client ids as decimal strings within the safe-integer range. Errors are
+`{"error": "..."}`.
 
 | Endpoint | Used for |
 | --- | --- |
-| `GET /health` | connection check |
+| `GET /health` | connection check (no auth) |
 | `GET /projects?includeArchived=true` | project list |
-| `POST /projects`, `PATCH /projects/:id` | create / archive etc. |
-| `GET /projects/:id/tasks` · `POST /tasks` · `PATCH /tasks/:id` · `DELETE /tasks/:id` | task tree (delete cascades to subtasks server-side, like `TaskRepo`) |
-| `GET /projects/:id/notes` · `POST /notes` · `PATCH /notes/:id` | notes incl. `body` (markdown) |
+| `POST /projects`, `PATCH /projects/:id` | create / archive / rename etc. |
+| `GET /projects/:id/tasks` · `POST /tasks` · `PATCH /tasks/:id` · `DELETE /tasks/:id` | task tree (delete cascades to subtasks and removes their note/attachment objects) |
+| `GET /projects/:id/notes` · `POST /notes` · `PATCH /notes/:id` | notes incl. `body` (markdown, stored in object storage) |
 | `GET /projects/:id/repos` | repos (name + desktop path, display only) |
 | `GET /projects/:id/attachments` | file metadata (name, size, task) |
 | `GET /projects/:id/credentials` | **metadata only** — never secret values |
-| `POST /credentials` | add metadata (no secret field by design) |
-| `GET /credentials/:id/secret` → `{ "value": "…" }` | the one reveal call; server should audit-log it |
-| `GET /projects/:id/timesheet` | current-month rows |
+| `POST /credentials` | add metadata only; no secret field by design |
+| `GET /credentials/:id/secret` + `X-Vault-Pin` header → `{ "value": "…" }` | the one reveal call; PIN sent in a header, never in the URL |
+| `GET /projects/:id/timesheet` (`?month=YYYY-MM`, default current UTC month) | month rows |
 | `GET /commit-links` | task ↔ commit mappings for the project set |
 
 Field shapes mirror `crates/core` exactly (`status`: `todo|in_progress|blocked|done`,
 priorities, note kinds, commit-link statuses, unix-second timestamps);
 see `src/domain.ts` and `src/api.ts` (the client). A task's description is
-its oldest note, as on desktop.
+its oldest note, as on desktop. Task tags follow the same rules (≤32 chars,
+no commas, unique ignoring case, first spelling kept).
 
 ## Security model
 
 - **Secrets are never stored on the device.** Vault screens show metadata
-  only. Reveal fetches one value from the server, shows it for 30 s, then
-  hides it; it is never copied to a store or clipboard by this app.
+  only. Reveal asks for the vault PIN, sends it in `X-Vault-Pin` for that one
+  request, and the server derives the key per request (nothing cached); the
+  value is shown for 30 s, then hidden; it is never copied to a store or
+  clipboard by this app. Credentials added from the phone are metadata-only
+  placeholders until a secret is set on desktop.
 - The API token is **session-only** (memory): cleared on disconnect/relaunch.
-  Use a revocable, short-lived token. (MMKV itself is unencrypted; it holds
-  the workspace cache and settings, never secrets — a future version should
-  move the token into a secure-storage Nitro module.)
+  Use a revocable, long random token over HTTPS or a trusted LAN. (MMKV
+  itself is unencrypted; it holds the workspace cache and settings, never
+  secrets — a future version should move the token into a secure-storage
+  Nitro module.)
 - Attachments with risky extensions (the `core::is_launch_risky` list) are
   badged and never auto-opened.
 - Credential *setting* stays on desktop, where the PIN-derived vault key is.
@@ -109,6 +133,9 @@ android/ ios/    native projects created by create-nitro-ui (SDK 0.8.0)
 ## Verification status
 
 - `bun run typecheck` passes.
+- The server (`devspace-server`) has DB-backed tests: `cargo test -p devspace-server`
+  (needs `DEVSPACE_TEST_MYSQL`, like the storage tests). Connected mode was
+  verified against those tests; end-to-end on a phone needs your server token.
 - Android: debug and release APKs build (`bun run android --build-only --release`);
   the release APK was installed on a Pixel 9 API 35 emulator and screens
   (Projects, Project detail, Task detail, Focus, Vault) checked in light and

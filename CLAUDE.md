@@ -12,6 +12,7 @@ Guidance for Claude when working in this repository.
 - **Credentials key:** derived with Argon2id from a 6-digit PIN (`vault.rs`; the user's choice over a passphrase), never stored; this replaces the keychain master key. The salt and check value are in the `vault` table. Credentials imported from SQLite must be typed again.
 - **Per machine:** `repo_paths` and `project_folders`.
 - MySQL will not cascade more than 15 levels: delete task trees through `TaskRepo` / `ProjectRepo`.
+- **HTTP API:** `crates/server` (`devspace-server` binary) exposes the same storage over JSON HTTP for the mobile companion in `mobile/` and any other client. Configured by `api_bind`, `api_user` (email or Google subject id the token acts as) and `api_token` in `storage.txt`/`.env` or the keychain (account `api_token`). `X-Vault-Pin` header unlocks one reveal; credentials created over HTTP are metadata-only. Desktop still calls `storage` directly.
 - **Tests** need a real MySQL: `scripts/test.sh` (each test gets a throwaway database).
 - SQLite (`migrations.rs`, `sqlite_import.rs`) remains only for the one-time import (`examples/mysql_init.rs`).
 - **Not done:** backup/export/import, a connection settings screen, database and storage calls off the UI thread, changing the vault PIN, resetting a repo path.
@@ -82,13 +83,15 @@ Suggested layout:
 ├── CLAUDE.md
 ├── crates/
 │   ├── core/        # domain models, rules, no UI
-│   ├── storage/     # sqlite, migrations, crypto, file store
+│   ├── storage/     # MySQL + object storage repos, migrations, vault crypto
+│   ├── server/      # HTTP JSON API over storage (devspace-server), shared by mobile
 │   ├── git/         # git2 wrapper, commit linking, patch-id
 │   ├── github/      # optional GitHub client (device flow, PRs, checks); ureq, no tokio
 │   ├── terminal/    # pty + alacritty_terminal wrapper
 │   ├── runner/      # std-only process runner for per-project run commands
 │   └── app/         # GPUI app, views, actions, main.rs
 ├── assets/          # icons, fonts, themes
+├── mobile/          # NitroUI mobile companion (React + TypeScript, Android/iOS)
 ├── samples/         # sample notes (markdown-demo.md also feeds the guide)
 └── docs/            # developer notes; docs/guide/ is the user guide shown in the app
 ```
@@ -295,6 +298,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```bash
 cargo build                         # debug build
 cargo run -p app                    # run the app
+cargo run -p devspace-server        # HTTP API shared by the mobile app
 cargo build --release               # optimized build
 cargo test --workspace              # all tests
 cargo test -p core                  # domain tests only

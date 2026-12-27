@@ -35,7 +35,16 @@ async function request<T>(config: ApiConfig, path: string, init?: FetchInit): Pr
   } catch {
     throw new Error('Could not reach the server. Check the base URL in Settings.')
   }
-  if (!response.ok) throw new Error(`Server answered with status ${response.status} for ${path}`)
+  if (!response.ok) {
+    // The server sends {"error": "..."} with a safe, user-facing message
+    // (e.g. "wrong PIN"); fall back to the status when the body is not JSON.
+    let message = `Server answered with status ${response.status} for ${path}`
+    try {
+      const body = (await response.json()) as { error?: unknown }
+      if (typeof body.error === 'string' && body.error !== '') message = body.error
+    } catch { /* not JSON */ }
+    throw new Error(message)
+  }
   return (await response.json()) as T
 }
 
@@ -116,9 +125,12 @@ export function pushCredentialMeta(config: ApiConfig, credential: CredentialMeta
   return request(config, '/credentials', json(credential))
 }
 
-/** The one call that returns a secret. The server should audit-log it; the
- * client shows the value briefly and never persists it. */
-export function revealCredential(config: ApiConfig, id: string): Promise<{ value: string }> {
-  return request<{ value: string }>(config, `/credentials/${id}/secret`)
+/** The one call that returns a secret. The vault PIN goes in a header and is
+ * never part of the URL; the server derives the key per request. The client
+ * keeps the returned value on screen briefly and never persists it. */
+export function revealCredential(config: ApiConfig, id: string, pin: string): Promise<{ value: string }> {
+  return request<{ value: string }>(config, `/credentials/${id}/secret`, {
+    headers: { 'X-Vault-Pin': pin },
+  })
 }
 

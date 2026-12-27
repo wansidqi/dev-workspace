@@ -78,6 +78,47 @@ impl CredentialRepo {
         Ok(())
     }
 
+    /// Inserts a credential's metadata with no secret value yet. For clients
+    /// that may label credentials (the HTTP API) but not set secrets, which
+    /// stays in the desktop vault. [`Self::has_secret`] is false and
+    /// [`Self::reveal`] refuses the row until a value is stored on desktop.
+    pub fn insert_metadata_only(
+        conn: &Connection,
+        meta: &CredentialMeta,
+    ) -> Result<(), StorageError> {
+        let user = conn.user_id()?;
+        conn.execute(
+            "INSERT INTO credentials
+                 (id, project_id, label, kind, nonce, ciphertext, created_at, username, host, user_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                meta.id.0,
+                meta.project_id.0,
+                meta.label,
+                kind_to_str(meta.kind),
+                Vec::<u8>::new(),
+                Vec::<u8>::new(),
+                meta.created_at,
+                meta.username,
+                meta.host,
+                user,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// True when the credential exists and has a stored secret. Metadata-only
+    /// rows (see [`Self::insert_metadata_only`]) have none.
+    pub fn has_secret(conn: &Connection, id: CredentialId) -> Result<bool, StorageError> {
+        let user = conn.user_id()?;
+        let has: Option<bool> = conn.query_opt(
+            "SELECT LENGTH(ciphertext) > 0 FROM credentials WHERE id = ?1 AND user_id = ?2",
+            params![id.0, user],
+            |row| row.get(0),
+        )?;
+        Ok(has.unwrap_or(false))
+    }
+
     /// Credentials of a project, oldest first. No secret data is read.
     pub fn list_for_project(
         conn: &Connection,
@@ -432,6 +473,23 @@ mod tests {
             ""
         )
         .is_err());
+    }
+
+    #[test]
+    fn metadata_only_credentials_have_no_secret_until_one_is_stored() {
+        let (conn, vault) = setup();
+        let placeholder = meta(1, 1, "placeholder");
+        CredentialRepo::insert_metadata_only(&conn, &placeholder).unwrap();
+        assert_eq!(
+            CredentialRepo::list_for_project(&conn, ProjectId(1)).unwrap(),
+            vec![placeholder]
+        );
+        assert!(!CredentialRepo::has_secret(&conn, CredentialId(1)).unwrap());
+        assert!(CredentialRepo::reveal(&conn, &vault, CredentialId(1)).is_err());
+
+        CredentialRepo::insert(&conn, &vault, &meta(2, 1, "real"), "v").unwrap();
+        assert!(CredentialRepo::has_secret(&conn, CredentialId(2)).unwrap());
+        assert!(!CredentialRepo::has_secret(&conn, CredentialId(99)).unwrap());
     }
 
     #[test]

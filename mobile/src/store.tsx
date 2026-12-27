@@ -110,7 +110,7 @@ export interface StoreActions {
   updateNote(id: Id, changes: { title?: string; kind?: Note['kind']; body?: string }): void
 
   createCredentialMeta(projectId: Id, label: string, kind: CredentialMeta['kind'], username: string, host: string): CredentialMeta
-  revealCredential(id: Id): Promise<string>
+  revealCredential(id: Id, pin: string): Promise<string>
 }
 
 interface StoreContextValue {
@@ -193,7 +193,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     createProject: (name, description) => {
       const project: Project = {
-        id: newId('p'), name: name.trim(), description: description.trim() === '' ? null : description.trim(),
+        id: newId(), name: name.trim(), description: description.trim() === '' ? null : description.trim(),
         archived: false, createdAt: nowSeconds(), updatedAt: nowSeconds(),
       }
       mutate((s) => ({ projects: [...s.projects, project] }))
@@ -210,17 +210,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     createTask: (projectId, parentId, title, priority) => {
       const now = nowSeconds()
       const task: Task = {
-        id: newId('t'), projectId, parentId, title: title.trim(), status: 'todo', priority,
+        id: newId(), projectId, parentId, title: title.trim(), status: 'todo', priority,
         dueAt: null, branch: null, tags: [], issueNumber: null, createdAt: now, updatedAt: now,
       }
       // A task's description is its oldest note on desktop; start one empty so
       // the task page always has somewhere to write.
       const note: Note = {
-        id: newId('n'), projectId, taskId: task.id, kind: 'note', title: task.title,
+        id: newId(), projectId, taskId: task.id, kind: 'note', title: task.title,
         body: '', objectKey: null, updatedAt: now,
       }
       mutate((s) => ({ tasks: [...s.tasks, task], notes: [...s.notes, note] }))
+      // Both are pushed: the server has no implicit description note on
+      // POST /tasks, so a connected workspace would lose it on the next sync.
       push('create task', (c) => api.pushTask(c, task))
+      push('create description note', (c) => api.pushNote(c, note))
       return task
     },
     updateTask: (id, changes) => {
@@ -256,7 +259,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     createNote: (projectId, taskId, title, kind) => {
       const note: Note = {
-        id: newId('n'), projectId, taskId, kind, title: title.trim(),
+        id: newId(), projectId, taskId, kind, title: title.trim(),
         body: '', objectKey: null, updatedAt: nowSeconds(),
       }
       mutate((s) => ({ notes: [...s.notes, note] }))
@@ -272,7 +275,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     createCredentialMeta: (projectId, label, kind, username, host) => {
       const meta: CredentialMeta = {
-        id: newId('c'), projectId, label: label.trim(), kind,
+        id: newId(), projectId, label: label.trim(), kind,
         username: username.trim(), host: host.trim(), createdAt: nowSeconds(),
       }
       mutate((s) => ({ credentials: [...s.credentials, meta] }))
@@ -281,8 +284,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       push('add credential', (c) => api.pushCredentialMeta(c, meta))
       return meta
     },
-    revealCredential: async (id) => {
-      const { value } = await api.revealCredential(config(), id)
+    revealCredential: async (id, pin) => {
+      const { value } = await api.revealCredential(config(), id, pin)
       return value
     },
   }), [config, mutate, push])
@@ -290,3 +293,4 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const value = useMemo(() => ({ state, actions }), [state, actions])
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>
 }
+

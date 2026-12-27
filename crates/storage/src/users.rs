@@ -81,6 +81,22 @@ impl UserRepo {
         )
     }
 
+    /// Looks up an account by email. The column's collation ignores case.
+    pub fn find_by_email(conn: &Connection, email: &str) -> Result<Option<User>, StorageError> {
+        conn.query_opt(
+            "SELECT id, google_sub, email, name FROM users WHERE email = ?1",
+            params![email.trim()],
+            |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    google_sub: r.get(1)?,
+                    email: r.get(2)?,
+                    name: r.get(3)?,
+                })
+            },
+        )
+    }
+
     pub fn get(conn: &Connection, id: i64) -> Result<Option<User>, StorageError> {
         conn.query_opt(
             "SELECT id, google_sub, email, name FROM users WHERE id = ?1",
@@ -166,6 +182,22 @@ mod tests {
             b.id
         );
         assert!(UserRepo::find_by_google_sub(&conn, "missing")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn find_by_email_matches_the_account() {
+        let conn = scratch_connection();
+        let a = UserRepo::find_or_create(&conn, "sub-e", "Ann@Example.com", "Ann", 10).unwrap();
+        assert_eq!(
+            UserRepo::find_by_email(&conn, " ann@example.com ")
+                .unwrap()
+                .unwrap()
+                .id,
+            a.id
+        );
+        assert!(UserRepo::find_by_email(&conn, "nobody@example.com")
             .unwrap()
             .is_none());
     }

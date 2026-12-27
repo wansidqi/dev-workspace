@@ -1,0 +1,22 @@
+[package]
+name = "devspace-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "devspace-server"
+path = "src/main.rs"
+
+[dependencies]
+devspace-core = { path = "../core" }
+devspace-storage = { path = "../storage" }
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dirs.workspace = true
+# Minimal blocking HTTP/1.1 server (one thread per connection, no async
+# runtime) so the crate stays small and the UI-free workspace avoids tokio.
+tiny_http = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

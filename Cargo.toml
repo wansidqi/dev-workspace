@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/core",
     "crates/storage",
+    "crates/server",
     "crates/git",
     "crates/github",
     "crates/google",

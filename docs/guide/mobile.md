@@ -9,13 +9,15 @@ DevSpace has a companion app for phones, in the `mobile` folder of the project. 
 - **Focus** — open work across all active projects, grouped into Overdue, Due today/tomorrow, Blocked and Up next. The tab shows a badge with the overdue count.
 - **Search** — one field across project names, task titles, tags and branches, note titles and bodies, and linked commit hashes, like the desktop palette in [Search, palette and shortcuts](topic:search).
 - **Notes** — read the rendered preview or edit the markdown source, with the kind chip (note, todo, script, SQL), as in [Notes](topic:notes).
-- **Vault** — credential metadata only, grouped by project. Secret values are never stored on the phone; when connected to a server, **Reveal** fetches one value for that screen and hides it again after 30 seconds. Setting or replacing a secret stays on desktop — see [Credentials vault](topic:credentials).
+- **Vault** — credential metadata only, grouped by project. Secret values are never stored on the phone; when connected to a server, **Reveal** asks for your 6-digit vault PIN, fetches that one value for the screen and hides it again after 30 seconds. Credentials added on the phone are placeholders without a secret until one is set on desktop. Setting or replacing a secret stays on desktop — see [Credentials vault](topic:credentials).
 
 ## Demo data and connecting a server
 
 With no server configured, the mobile app runs on sample data stored on the phone, so every screen works offline. Changes you make there persist across launches, and **Reset demo data** in the mobile Settings restores the sample.
 
-To use your real workspace, point the mobile **Settings → Server connection** at a DevSpace sync server and press **Connect & sync**. There is no sync server in this project yet — the desktop app talks to MySQL and object storage directly — so connected mode needs a small server implementing the contract documented in `mobile/README.md`. Until then, mobile edits stay on the phone. The access token you enter is kept in memory for that session only and is never saved on the phone; use a revocable, short-lived token. See [Settings and data](topic:settings) for how the desktop servers fit together.
+To use your real workspace, run the DevSpace HTTP server from this project (`cargo run -p devspace-server`, documented in `mobile/README.md`) so it shares the same MySQL database and object storage as the desktop app. It needs a static access token and the account it acts as (`api_token` and `api_user`), and its listen address (`api_bind`) set for the phone to reach it on your network. Then point the mobile **Settings → Server connection** at the server's URL, enter the token, and press **Connect & sync**. Connecting replaces the phone's local data with your account's workspace and caches it for offline reading; edits made on the phone are sent to the server as you make them (last write wins if the same note is edited in two places).
+
+The access token you enter is kept in memory for that session only and is never saved on the phone. See [Settings and data](topic:settings) for how the desktop servers fit together.
 
 ## What stays on desktop
 

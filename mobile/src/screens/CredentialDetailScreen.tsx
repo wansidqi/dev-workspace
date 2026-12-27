@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Text, View } from 'nitro-ui-renderer'
 import { useStore } from '../store'
 import { useTheme } from '../theme'
-import { Button, Card, Chip, EmptyState, Screen } from '../ui'
+import { Button, Card, Chip, EmptyState, Screen, TextField } from '../ui'
 import type { RootNavigation } from '../nav'
 import type { Id } from '../domain'
 import { credentialKindLabel, formatDate } from '../domain'
@@ -19,6 +19,8 @@ export function CredentialDetailScreen({ navigation, route }: {
   const [secondsLeft, setSecondsLeft] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Vault PIN for this reveal only: kept in this screen's memory, never saved.
+  const [pin, setPin] = useState('')
 
   const cred = state.credentials.find((c) => c.id === route.params.credentialId)
   const project = cred !== undefined ? state.projects.find((p) => p.id === cred.projectId) : undefined
@@ -41,12 +43,17 @@ export function CredentialDetailScreen({ navigation, route }: {
   }
 
   const reveal = () => {
+    if (!/^\d{6}$/.test(pin)) {
+      setError('Enter your 6-digit vault PIN.')
+      return
+    }
     setBusy(true)
     setError(null)
-    actions.revealCredential(cred.id)
+    actions.revealCredential(cred.id, pin)
       .then((value) => {
         setSecret(value)
         setSecondsLeft(REVEAL_SECONDS)
+        setPin('')
       })
       .catch((e: unknown) => {
         setError(e instanceof Error ? e.message : 'Reveal failed.')
@@ -57,6 +64,7 @@ export function CredentialDetailScreen({ navigation, route }: {
   const hide = () => {
     setSecret(null)
     setSecondsLeft(0)
+    setPin('')
   }
 
   return (
@@ -101,9 +109,16 @@ export function CredentialDetailScreen({ navigation, route }: {
           ) : (
             <>
               <Text fontSize={13} color={t.textSecondary}>
-                Reveal fetches the value from your server for this screen only, then auto-hides. Your server
-                should audit-log reveals.
+                Reveal asks your server to decrypt the value for this screen only, then auto-hides after
+                30 seconds. The vault PIN is sent with that one request and is never stored on this phone.
+                Credentials added here have no secret yet — set the value on desktop.
               </Text>
+              <TextField
+                key={`pin-${cred.id}`}
+                label="Vault PIN (6 digits)"
+                placeholder="••••••"
+                onChanged={setPin}
+              />
               {error !== null && <Text fontSize={13} color={t.danger}>{error}</Text>}
               <Button title={busy ? 'Revealing…' : 'Reveal secret'} onPress={reveal} disabled={busy} />
             </>

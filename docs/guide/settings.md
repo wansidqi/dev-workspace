@@ -50,7 +50,7 @@ Accounts are shared through the database: sign in with the same Google account o
 
 ## Phone companion
 
-The companion phone app lives in the `mobile` folder of this project. It shows your projects, tasks, notes and timesheet on iOS and Android, with the vault in metadata-only form. It runs on sample data until pointed at a sync server (there is no sync server in this project yet; the desktop app talks to MySQL and object storage directly). See [Mobile companion](topic:mobile).
+The companion phone app lives in the `mobile` folder of this project. It shows your projects, tasks, notes and timesheet on iOS and Android, with the vault in metadata-only form. It runs on sample data until pointed at the DevSpace HTTP server (run `cargo run -p devspace-server` from this project), which shares the same MySQL database and object storage as the desktop app. See [Mobile companion](topic:mobile).
 
 ## Backup, export and import
 

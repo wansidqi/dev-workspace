@@ -128,11 +128,7 @@ impl ApiObjectStore {
                 "no object storage API key configured".into(),
             ));
         }
-        let key_prefix = config
-            .key_prefix
-            .trim()
-            .trim_matches('/')
-            .to_owned();
+        let key_prefix = config.key_prefix.trim().trim_matches('/').to_owned();
         if !key_prefix.is_empty() {
             check_key(&key_prefix)?;
         }
@@ -470,7 +466,8 @@ mod tests {
             "http://127.0.0.1:3001/api/v1/buckets/documents/objects/devspace%2Fprojects%2F1%2Fnotes%2Fa.md"
         );
         let read = store.read_url(store.read_base.as_deref().unwrap(), "projects/1/notes/a.md");
-        assert!(read.starts_with("https://s3.sidqi.me/documents/devspace/projects/1/notes/a.md?devspace="));
+        assert!(read
+            .starts_with("https://s3.sidqi.me/documents/devspace/projects/1/notes/a.md?devspace="));
         let mut bad = config();
         bad.key_prefix = "../escape".into();
         assert!(ApiObjectStore::new(bad).is_err());
