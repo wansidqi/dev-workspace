@@ -10,11 +10,11 @@
 use crate::theme::TypeScale;
 use std::time::Duration;
 
+use devspace_api::Secret;
 use devspace_core::{
     env_block_display_name, is_env_block_label, CredentialId, CredentialKind, CredentialMeta,
     ProjectId,
 };
-use devspace_storage::{Secret, VaultRecord};
 use gpui::{
     div, prelude::*, px, relative, ClipboardItem, Context, Entity, FocusHandle, MouseButton,
     SharedString, Window,
@@ -871,13 +871,15 @@ impl CredentialsPanel {
         cx.notify();
     }
 
-    /// Derives the key from the typed pin, off the UI thread.
+    /// Verifies (or creates) the vault on the server with the typed pin, off
+    /// the UI thread. The server derives the key; only the PIN is kept in
+    /// memory for this run.
     fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.unlocking {
             return;
         }
-        let record = match self.state.read(cx).vault_record() {
-            Ok(record) => record,
+        let has_pin = match self.state.read(cx).vault_has_pin() {
+            Ok(has) => has,
             Err(message) => {
                 self.notice = Some((message, true));
                 cx.notify();
@@ -888,7 +890,7 @@ impl CredentialsPanel {
         if pin.is_empty() {
             return;
         }
-        if record.is_none() {
+        if !has_pin {
             let repeat = Secret::new(self.repeat_input.read(cx).content.to_string());
             if repeat.is_empty() {
                 let handle = self.repeat_input.read(cx).focus_handle.clone();
@@ -901,34 +903,33 @@ impl CredentialsPanel {
                 return;
             }
         }
+        let api = self.state.read(cx).api_client();
         self.unlocking = true;
         self.notice = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result =
-                cx.background_executor()
-                    .spawn(async move {
-                        match record {
-                            Some(record) => record.unlock(&pin).map(|vault| (vault, None)),
-                            None => VaultRecord::create(&pin)
-                                .map(|(record, vault)| (vault, Some(record))),
-                        }
-                    })
-                    .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let checked = if has_pin {
+                        api.vault_unlock(&pin)
+                    } else {
+                        api.vault_create(&pin)
+                    };
+                    checked.map(|()| pin)
+                })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.unlocking = false;
-                let opened = result.map_err(|e| e.to_string()).and_then(|(vault, new)| {
-                    this.state
-                        .update(cx, |state, _| state.open_vault(vault, new.as_ref()))
-                });
-                match opened {
-                    Ok(()) => {
+                match result {
+                    Ok(pin) => {
+                        this.state.update(cx, |state, _| state.open_vault(pin));
                         for input in [&this.pin_input, &this.repeat_input] {
                             input.update(cx, |i, cx| i.reset(window, cx));
                         }
                         this.notice = Some(("Vault unlocked".into(), false));
                     }
-                    Err(message) => this.notice = Some((message, true)),
+                    Err(error) => this.notice = Some((error.message, true)),
                 }
                 cx.notify();
             });
@@ -2255,7 +2256,7 @@ impl Render for CredentialsPanel {
         }
         let unlocked = self.state.read(cx).vault_unlocked();
         // Only looked up while locked, to word the form.
-        let choosing = !unlocked && matches!(self.state.read(cx).vault_record(), Ok(None));
+        let choosing = !unlocked && matches!(self.state.read(cx).vault_has_pin(), Ok(false));
         let new_credential = (unlocked && project.is_some() && !self.adding).then(|| {
             ui::button(
                 &theme,

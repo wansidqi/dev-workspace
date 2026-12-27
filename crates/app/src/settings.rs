@@ -521,7 +521,6 @@ mod tests {
     fn scratch(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("devspace-settings-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -534,7 +533,6 @@ mod tests {
         assert_eq!(load(&dir.join("settings.txt")), Settings::default());
         std::fs::write(dir.join("big.txt"), vec![b'a'; 200_000]).unwrap();
         assert_eq!(load(&dir.join("big.txt")), Settings::default());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -553,27 +551,20 @@ mod tests {
             !path.with_extension("txt.tmp").exists(),
             "temp file is gone"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn state_with_projects() -> (AppState, PathBuf) {
-        let dir = scratch("state");
-        let conn = devspace_storage::scratch_connection();
-        let paths = devspace_storage::WorkspacePaths::new(dir.clone());
-        let mut state = AppState::new(
-            conn,
-            paths,
-            std::sync::Arc::new(devspace_storage::MemoryObjectStore::default()),
-        );
+    fn state_with_projects() -> (AppState, crate::test_support::TestServer) {
+        let server = crate::test_support::TestServer::new();
+        let mut state = server.state();
         state.create_project("First");
         state.create_project("Second");
         state.create_task("only task");
-        (state, dir)
+        (state, server)
     }
 
     #[test]
     fn restore_selects_the_saved_project_and_task() {
-        let (mut state, dir) = state_with_projects();
+        let (mut state, _server) = state_with_projects();
         let second = state.selected_project.unwrap().0;
         let task = state.tasks[0].id.0;
         let first = state
@@ -592,12 +583,11 @@ mod tests {
         };
         assert_eq!(restore_selection(&mut state, &settings), Some(TaskId(task)));
         assert_eq!(state.selected_project.map(|p| p.0), Some(second));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn stale_ids_degrade_to_defaults() {
-        let (mut state, dir) = state_with_projects();
+        let (mut state, _server) = state_with_projects();
         let current = state.selected_project;
         let missing_project = Settings {
             last_project: Some(9999),
@@ -614,12 +604,11 @@ mod tests {
         };
         assert_eq!(restore_selection(&mut state, &missing_task), None);
         assert_eq!(state.selected_project, current);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn archived_projects_are_not_restored() {
-        let (mut state, dir) = state_with_projects();
+        let (mut state, _server) = state_with_projects();
         let current = state.selected_project.unwrap();
         let other = state.projects.iter().find(|p| p.id != current).unwrap().id;
         state.archive_project(other);
@@ -629,6 +618,5 @@ mod tests {
         };
         assert_eq!(restore_selection(&mut state, &settings), None);
         assert_ne!(state.selected_project, Some(other));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

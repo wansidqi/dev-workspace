@@ -9,7 +9,6 @@ use devspace_core::{
     RemoteIssue, RepoId, Task, TaskId,
 };
 use devspace_storage::new_id;
-use devspace_storage::{IssueLinkRepo, TaskRepo};
 
 /// What was edited on a linked task since it was last sent to GitHub.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -40,9 +39,7 @@ pub const BODY_NOTE_TITLE: &str = "Description";
 impl AppState {
     pub(super) fn reload_issue_links(&mut self) {
         self.issue_links = match self.selected_project {
-            Some(project) => {
-                IssueLinkRepo::list_for_project(&self.conn, project).unwrap_or_default()
-            }
+            Some(project) => self.api.list_issue_links(project).unwrap_or_default(),
             None => Vec::new(),
         };
     }
@@ -119,7 +116,7 @@ impl AppState {
 
     /// Links a task to an issue it was just published as.
     pub fn link_task(&mut self, link: IssueLink) -> Result<(), String> {
-        IssueLinkRepo::set(&self.conn, &link).map_err(|e| e.to_string())?;
+        self.api.set_issue_link(&link).map_err(|e| e.message)?;
         self.reload_issue_links();
         Ok(())
     }
@@ -127,7 +124,11 @@ impl AppState {
     /// Remembers the issue's `updated_at` after a push, so the next pull
     /// does not take our own change for a remote one.
     pub fn set_link_remote_updated(&mut self, task: TaskId, remote_updated: &str) {
-        if IssueLinkRepo::set_remote_updated(&self.conn, task, remote_updated).is_ok() {
+        if self
+            .api
+            .set_issue_link_remote_updated(task, remote_updated)
+            .is_ok()
+        {
             if let Some(link) = self.issue_links.iter_mut().find(|l| l.task_id == task) {
                 link.remote_updated = remote_updated.to_string();
             }
@@ -144,7 +145,8 @@ impl AppState {
             return;
         }
         task.set_status(status, now());
-        let _ = TaskRepo::update(&self.conn, task);
+        let saved = task.clone();
+        let _ = self.api.update_task(&saved);
         self.mark_dirty(id, |d| d.status = true);
     }
 
@@ -185,11 +187,9 @@ impl AppState {
                 issue_id: issue.id,
                 remote_updated: issue.updated_at.clone(),
             };
-            if TaskRepo::insert(&self.conn, &task).is_err()
-                || IssueLinkRepo::set(&self.conn, &link).is_err()
-            {
+            if self.api.insert_task(&task).is_err() || self.api.set_issue_link(&link).is_err() {
                 // Leave no half-imported task behind.
-                let _ = TaskRepo::delete(&self.conn, id);
+                let _ = self.api.delete_task(id);
                 continue;
             }
             self.tasks.push(task);
@@ -216,12 +216,14 @@ impl AppState {
             .cloned()
             .collect();
         for (task_id, parent) in parent_changes(&self.tasks, &links, issues) {
-            if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                task.parent_id = parent;
-                task.updated_at = now();
-                if TaskRepo::update(&self.conn, task).is_ok() {
-                    stats.reparented += 1;
-                }
+            let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) else {
+                continue;
+            };
+            task.parent_id = parent;
+            task.updated_at = now();
+            let saved = task.clone();
+            if self.api.update_task(&saved).is_ok() {
+                stats.reparented += 1;
             }
         }
         stats
@@ -230,31 +232,38 @@ impl AppState {
     /// Brings one linked task in line with its issue. Returns whether the
     /// task still exists.
     fn apply_remote_issue(&mut self, task_id: TaskId, issue: &RemoteIssue) -> bool {
-        let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) else {
+        let Some(pos) = self.tasks.iter().position(|t| t.id == task_id) else {
             return false;
         };
-        if !issue.title.trim().is_empty() {
-            task.title = issue.title.trim().to_string();
+        {
+            let task = &mut self.tasks[pos];
+            if !issue.title.trim().is_empty() {
+                task.title = issue.title.trim().to_string();
+            }
+            task.status = status_from_remote(task.status, issue.closed);
+            task.updated_at = now();
         }
-        task.status = status_from_remote(task.status, issue.closed);
-        task.updated_at = now();
-        let _ = TaskRepo::update(&self.conn, task);
+        let saved = self.tasks[pos].clone();
+        let _ = self.api.update_task(&saved);
 
         // Tags mirror labels on a linked task.
         let wanted = tags_from_labels(&issue.labels);
-        let current = task.tags.clone();
-        for tag in &current {
-            if !wanted.iter().any(|w| w.eq_ignore_ascii_case(tag)) {
-                let _ = TaskRepo::remove_tag(&self.conn, task_id, tag);
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.remove_tag(tag, now());
-                }
+        let current = self.tasks[pos].tags.clone();
+        let mut tags: Vec<String> = current
+            .iter()
+            .filter(|t| wanted.iter().any(|w| w.eq_ignore_ascii_case(t)))
+            .cloned()
+            .collect();
+        for tag in &wanted {
+            if !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                tags.push(tag.clone());
             }
         }
-        for tag in &wanted {
-            if let Ok(true) = TaskRepo::add_tag(&self.conn, task_id, tag) {
+        if tags != current {
+            if let Ok(saved) = self.api.set_task_tags(task_id, &tags, now()) {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                    let _ = task.add_tag(tag, now());
+                    task.tags = saved.tags;
+                    task.updated_at = saved.updated_at;
                 }
             }
         }
@@ -281,29 +290,16 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestServer;
     use devspace_core::TaskStatus;
-    use devspace_storage::{scratch_connection, WorkspacePaths};
 
-    fn setup() -> (AppState, std::path::PathBuf, RepoId) {
-        let dir = std::env::temp_dir().join(format!(
-            "devspace-issues-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let conn = scratch_connection();
-        let mut state = AppState::new(
-            conn,
-            WorkspacePaths::new(dir.join("data")),
-            std::sync::Arc::new(devspace_storage::MemoryObjectStore::default()),
-        );
+    fn setup() -> (AppState, TestServer, RepoId) {
+        let server = TestServer::new();
+        let mut state = server.state();
         state.create_project("P");
         state.link_repo("/not/a/real/repo", "repo");
         let repo = state.repos[0].id;
-        (state, dir, repo)
+        (state, server, repo)
     }
 
     fn issue(number: u64, title: &str, body: &str, updated: &str) -> RemoteIssue {
@@ -321,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_pull_imports_issues_with_body_tags_and_hierarchy() {
-        let (mut state, dir, repo) = setup();
+        let (mut state, _server, repo) = setup();
         let mut child = issue(2, "Child", "child body", "t1");
         child.parent_number = Some(1);
         let stats = state.apply_issue_pull(repo, &[issue(1, "Parent", "# hi", "t1"), child]);
@@ -357,12 +353,11 @@ mod tests {
             }],
         );
         assert!(!again.changed());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_remote_change_updates_title_status_tags_and_body() {
-        let (mut state, dir, repo) = setup();
+        let (mut state, _server, repo) = setup();
         state.apply_issue_pull(repo, &[issue(1, "Old", "old body", "t1")]);
         let id = state.tasks[0].id;
         state.set_task_status(id, TaskStatus::InProgress);
@@ -391,12 +386,11 @@ mod tests {
             TaskStatus::Done
         );
         assert!(!state.has_dirty());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn only_linked_tasks_are_marked_dirty_and_edits_merge() {
-        let (mut state, dir, repo) = setup();
+        let (mut state, _server, repo) = setup();
         state.create_task("local only");
         let local = state.tasks[0].id;
         state.rename_task(local, "renamed locally");
@@ -424,12 +418,11 @@ mod tests {
         assert!(!state.has_dirty());
         state.restore_dirty(linked, taken[0].1);
         assert!(state.has_dirty());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn the_oldest_note_is_the_body_and_the_rest_are_extras() {
-        let (mut state, dir, _) = setup();
+        let (mut state, _server, _) = setup();
         state.create_task("T");
         let task = state.tasks[0].id;
         assert_eq!(state.body_note(task), None);
@@ -445,16 +438,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![second]
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn deleting_a_linked_task_drops_its_link() {
-        let (mut state, dir, repo) = setup();
+        let (mut state, _server, repo) = setup();
         state.apply_issue_pull(repo, &[issue(1, "A", "", "t1")]);
         let id = state.tasks[0].id;
         state.delete_task(id);
         assert!(state.issue_links.is_empty());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

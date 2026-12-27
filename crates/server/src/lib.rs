@@ -16,31 +16,42 @@
 //!   can drive [`handle`] with any [`Connection`] and [`ObjectStore`].
 
 use std::io::Read;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use devspace_api::{
+    parse_credential_kind, parse_kind, parse_link_status, parse_priority, parse_status,
+    AttachmentDto, CommitLinkDto, CredentialDto, IssueLinkDto, NoteDto, NoteHitDto, NoteTextHitDto,
+    PinDto, ProjectDto, RepoDto, RevealDto, RunCommandDto, SearchDto, Secret, TaskDto, TaskHitDto,
+    TimesheetMonthDto, TimesheetRowDto, TimesheetRowFullDto, TimesheetSettingsDto,
+    TimesheetTableDto, UserDto,
+};
 use devspace_core::{
-    descendants_of, normalize_tag, CredentialId, CredentialMeta, Note, NoteId, Project, ProjectId,
-    Task, TaskId,
+    descendants_of, normalize_tag, sanitize_file_name, Attachment, AttachmentId, CommitLink,
+    CommitLinkId, CredentialId, CredentialMeta, IssueLink, Note, NoteId, Project, ProjectId, Repo,
+    RepoId, RunCommand, RunCommandId, Task, TaskId, TimesheetRow,
 };
 use devspace_storage::{
     object_key, AttachmentRepo, CommitLinkRepo, Connection, CredentialRepo, IssueLinkRepo,
-    NoteRepo, ObjectStore, ProjectRepo, RepoRepo, TaskRepo, TimesheetRepo, VaultRepo,
+    NoteRepo, ObjectStore, ProjectFolderRepo, ProjectRepo, RepoRepo, RunCommandRepo, Storage,
+    TaskRepo, TimesheetRepo, UserRepo, VaultRepo,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-pub mod dto;
-use dto::{
-    parse_credential_kind, parse_kind, parse_priority, parse_status, AttachmentDto, CommitLinkDto,
-    CredentialDto, NoteDto, ProjectDto, RepoDto, RevealDto, TaskDto, TimesheetRowDto,
-};
-
-/// Largest accepted request body (notes are markdown; 2 MiB is generous).
+/// Largest accepted JSON request body (notes are markdown; 2 MiB is generous).
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Largest accepted attachment upload. The body is buffered in memory while
+/// it is copied to object storage, so this stays bounded.
+pub const MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 /// Largest accepted `X-Vault-Pin` value; anything longer is rejected before
 /// any key derivation runs.
 const MAX_PIN_BYTES: usize = 16;
+
+const JSON_TYPE: &str = "application/json; charset=utf-8";
 
 /// One parsed HTTP request, independent of the HTTP library so handlers can
 /// be tested without sockets.
@@ -81,8 +92,8 @@ impl Request {
             .split('&')
             .filter(|s| !s.is_empty())
             .map(|pair| match pair.split_once('=') {
-                Some((k, v)) => (k.to_owned(), v.to_owned()),
-                None => (pair.to_owned(), String::new()),
+                Some((k, v)) => (percent_decode(k), percent_decode(v)),
+                None => (percent_decode(pair), String::new()),
             })
             .collect();
         let headers = headers
@@ -114,12 +125,36 @@ impl Request {
     }
 }
 
-/// A JSON response. Error bodies are `{"error":"..."}`; messages never
-/// contain secrets, tokens or PINs.
+/// Decodes `%XX` escapes in a query component. `+` is left alone (clients
+/// encode spaces as `%20`), and invalid escapes are kept verbatim.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A response: JSON (or an error body `{"error":"..."}`), or raw bytes for
+/// attachment downloads. Messages never contain secrets, tokens or PINs.
 #[derive(Debug, Clone)]
 pub struct Response {
     pub status: u16,
     pub body: String,
+    pub binary: Option<Vec<u8>>,
+    pub content_type: &'static str,
 }
 
 impl Response {
@@ -128,11 +163,22 @@ impl Response {
             status,
             body: serde_json::to_string(value)
                 .unwrap_or_else(|_| "{\"error\":\"could not encode JSON\"}".to_owned()),
+            binary: None,
+            content_type: JSON_TYPE,
         }
     }
 
     pub fn error(status: u16, message: &str) -> Self {
         Self::json(status, &serde_json::json!({ "error": message }))
+    }
+
+    pub fn bytes(status: u16, content_type: &'static str, data: Vec<u8>) -> Self {
+        Self {
+            status,
+            body: String::new(),
+            binary: Some(data),
+            content_type,
+        }
     }
 }
 
@@ -164,12 +210,14 @@ pub fn authorized(req: &Request, token: &str) -> bool {
     constant_time_eq(provided.trim().as_bytes(), token.as_bytes())
 }
 
-/// What a handler works with: the caller's user-scoped connection, the object
-/// store for note bodies, and the clock (injectable for tests).
+/// What a handler works with: the caller's user-scoped connection, the account
+/// id it is scoped to, the object store for note bodies and attachments, and
+/// the clock (injectable for tests).
 pub struct Context<'a> {
     pub conn: &'a Connection,
     pub objects: &'a dyn ObjectStore,
     pub now: i64,
+    pub user_id: i64,
 }
 
 /// The whole request pipeline: public health check, bearer-token check, then
@@ -179,6 +227,7 @@ pub fn dispatch<F>(
     req: &Request,
     token: &str,
     objects: &dyn ObjectStore,
+    user_id: i64,
     now: i64,
     connect: F,
 ) -> Response
@@ -198,6 +247,7 @@ where
                 conn: &conn,
                 objects,
                 now,
+                user_id,
             },
         ),
         Err(e) => {
@@ -212,23 +262,56 @@ where
 pub fn handle(req: &Request, ctx: &Context) -> Response {
     let s: Vec<&str> = req.segments.iter().map(String::as_str).collect();
     match (req.method.as_str(), s.as_slice()) {
+        ("GET", ["me"]) => me(ctx),
         ("GET", ["projects"]) => list_projects(req, ctx),
         ("POST", ["projects"]) => create_project(req, ctx),
         ("PATCH", ["projects", id]) => patch_project(id, req, ctx),
+        ("GET", ["projects", id, "folder"]) => get_project_folder(id, ctx),
+        ("PUT", ["projects", id, "folder"]) => put_project_folder(id, req, ctx),
+        ("DELETE", ["projects", id, "folder"]) => delete_project_folder(id, ctx),
         ("GET", ["projects", id, "tasks"]) => list_tasks(id, ctx),
         ("GET", ["projects", id, "notes"]) => list_notes(id, ctx),
         ("GET", ["projects", id, "repos"]) => list_repos(id, ctx),
+        ("POST", ["projects", id, "repos"]) => create_repo(id, req, ctx),
+        ("DELETE", ["repos", id]) => delete_repo(id, ctx),
         ("GET", ["projects", id, "attachments"]) => list_attachments(id, ctx),
+        ("POST", ["projects", id, "attachments"]) => upload_attachment(id, req, ctx),
+        ("DELETE", ["attachments", id]) => delete_attachment(id, ctx),
+        ("GET", ["attachments", id, "content"]) => attachment_content(id, ctx),
         ("GET", ["projects", id, "credentials"]) => list_credentials(id, ctx),
         ("GET", ["projects", id, "timesheet"]) => list_timesheet(id, req, ctx),
+        ("GET", ["projects", id, "issue-links"]) => list_issue_links(id, ctx),
+        ("GET", ["projects", id, "run-commands"]) => list_run_commands(id, ctx),
         ("POST", ["tasks"]) => create_task(req, ctx),
         ("PATCH", ["tasks", id]) => patch_task(id, req, ctx),
         ("DELETE", ["tasks", id]) => delete_task(id, ctx),
+        ("PUT", ["tasks", id, "issue-link"]) => put_issue_link(id, req, ctx),
+        ("PATCH", ["tasks", id, "issue-link"]) => patch_issue_link(id, req, ctx),
+        ("DELETE", ["tasks", id, "issue-link"]) => delete_issue_link(id, ctx),
         ("POST", ["notes"]) => create_note(req, ctx),
+        ("GET", ["notes", id]) => get_note(id, ctx),
         ("PATCH", ["notes", id]) => patch_note(id, req, ctx),
+        ("DELETE", ["notes", id]) => delete_note(id, ctx),
         ("POST", ["credentials"]) => create_credential(req, ctx),
+        ("PATCH", ["credentials", id]) => patch_credential(id, req, ctx),
+        ("DELETE", ["credentials", id]) => delete_credential(id, ctx),
         ("GET", ["credentials", id, "secret"]) => reveal_credential(id, req, ctx),
-        ("GET", ["commit-links"]) => list_commit_links(ctx),
+        ("PUT", ["credentials", id, "secret"]) => put_credential_secret(id, req, ctx),
+        ("GET", ["vault"]) => vault_status(ctx),
+        ("POST", ["vault"]) => vault_create(req, ctx),
+        ("POST", ["vault", "unlock"]) => vault_unlock(req, ctx),
+        ("GET", ["commit-links"]) => list_commit_links(req, ctx),
+        ("POST", ["commit-links"]) => create_commit_links(req, ctx),
+        ("PATCH", ["commit-links", id]) => patch_commit_link(id, req, ctx),
+        ("DELETE", ["commit-links", id]) => delete_commit_link(id, ctx),
+        ("GET", ["search"]) => search(req, ctx),
+        ("GET", ["timesheet", "settings"]) => get_timesheet_settings(ctx),
+        ("PUT", ["timesheet", "settings"]) => put_timesheet_settings(req, ctx),
+        ("GET", ["timesheet", "months", month]) => get_timesheet_month(month, ctx),
+        ("PUT", ["timesheet", "months", month]) => put_timesheet_month(month, req, ctx),
+        ("POST", ["run-commands"]) => create_run_command(req, ctx),
+        ("PATCH", ["run-commands", id]) => update_run_command(id, req, ctx),
+        ("DELETE", ["run-commands", id]) => delete_run_command(id, ctx),
         _ => Response::error(404, "not found"),
     }
 }
@@ -864,10 +947,34 @@ fn list_credentials(id: &str, ctx: &Context) -> Response {
     }
 }
 
+fn me(ctx: &Context) -> Response {
+    match UserRepo::get(ctx.conn, ctx.user_id) {
+        Ok(Some(u)) => Response::json(
+            200,
+            &UserDto {
+                id: u.id.to_string(),
+                google_sub: u.google_sub,
+                email: u.email,
+                name: u.name,
+            },
+        ),
+        Ok(None) => Response::error(404, "account not found"),
+        Err(e) => storage_error(e),
+    }
+}
+
 fn create_credential(req: &Request, ctx: &Context) -> Response {
-    let dto: CredentialDto = match body_json(req) {
+    let value: Value = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(_) => return Response::error(400, "body must be valid JSON in the expected shape"),
+    };
+    let secret = value
+        .get("value")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let dto: CredentialDto = match serde_json::from_value(value) {
+        Ok(v) => v,
+        Err(_) => return Response::error(400, "body must be valid JSON in the expected shape"),
     };
     let id = match id_of(&dto.id) {
         Ok(v) => v,
@@ -888,16 +995,73 @@ fn create_credential(req: &Request, ctx: &Context) -> Response {
     } else {
         ctx.now
     };
-    let meta = match CredentialMeta::new(CredentialId(id), project.id, dto.label, kind, created)
-        .and_then(|m| m.with_contact(&dto.username, &dto.host))
-    {
+    // `.env` labels are reserved for vault-managed env blocks; they are built
+    // through `new_env_block`, ordinary credentials through `new` + contact.
+    let meta = if devspace_core::is_env_block_label(&dto.label) {
+        let name = dto.label.strip_prefix(".env:").filter(|n| !n.is_empty());
+        CredentialMeta::new_env_block(CredentialId(id), project.id, name, created)
+    } else {
+        CredentialMeta::new(CredentialId(id), project.id, dto.label, kind, created)
+            .and_then(|m| m.with_contact(&dto.username, &dto.host))
+    };
+    let meta = match meta {
         Ok(m) => m,
         Err(e) => return Response::error(400, &e.to_string()),
     };
-    if let Err(e) = CredentialRepo::insert_metadata_only(ctx.conn, &meta) {
-        return storage_error(e);
+    // A secret value needs the vault PIN for this request; without a value
+    // the row is metadata only (the mobile app's "add credential").
+    let result = match &secret {
+        Some(value) => match unlocked_vault(ctx, req) {
+            Ok(vault) => CredentialRepo::insert(ctx.conn, &vault, &meta, value),
+            Err(resp) => return resp,
+        },
+        None => CredentialRepo::insert_metadata_only(ctx.conn, &meta),
+    };
+    if let Err(e) = result {
+        return validation_error(e);
     }
     Response::json(201, &CredentialDto::from(&meta))
+}
+
+/// Maps a domain validation error to 400 with its message; anything else is a
+/// storage error.
+fn validation_error(e: devspace_storage::StorageError) -> Response {
+    match &e {
+        devspace_storage::StorageError::Domain(inner) => Response::error(400, &inner.to_string()),
+        _ => storage_error(e),
+    }
+}
+
+/// Derives the vault key from the request's `X-Vault-Pin` header for this one
+/// operation. The key (and PIN) are dropped when the returned vault is.
+fn unlocked_vault(ctx: &Context, req: &Request) -> Result<devspace_storage::Vault, Response> {
+    let Some(pin) = req.header("x-vault-pin") else {
+        return Err(Response::error(
+            400,
+            "the X-Vault-Pin header is required for this operation",
+        ));
+    };
+    if pin.len() > MAX_PIN_BYTES {
+        return Err(Response::error(400, "the PIN must be 6 digits"));
+    }
+    let record = match VaultRepo::load(ctx.conn) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return Err(Response::error(
+                409,
+                "no vault PIN has been set yet; set one in the desktop app",
+            ))
+        }
+        Err(e) => return Err(storage_error(e)),
+    };
+    match record.unlock(pin) {
+        Ok(v) => Ok(v),
+        Err(devspace_storage::VaultError::WrongPin) => Err(Response::error(403, "wrong PIN")),
+        Err(devspace_storage::VaultError::InvalidPin) => {
+            Err(Response::error(400, "the PIN must be 6 digits"))
+        }
+        Err(e) => Err(Response::error(400, &e.to_string())),
+    }
 }
 
 fn reveal_credential(id: &str, req: &Request, ctx: &Context) -> Response {
@@ -905,29 +1069,9 @@ fn reveal_credential(id: &str, req: &Request, ctx: &Context) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     });
-    let Some(pin) = req.header("x-vault-pin") else {
-        return Response::error(400, "the X-Vault-Pin header is required to reveal a secret");
-    };
-    if pin.len() > MAX_PIN_BYTES {
-        return Response::error(400, "the PIN must be 6 digits");
-    }
-    let record = match VaultRepo::load(ctx.conn) {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return Response::error(
-                409,
-                "no vault PIN has been set yet; set one in the desktop app",
-            )
-        }
-        Err(e) => return storage_error(e),
-    };
-    let vault = match record.unlock(pin) {
+    let vault = match unlocked_vault(ctx, req) {
         Ok(v) => v,
-        Err(devspace_storage::VaultError::WrongPin) => return Response::error(403, "wrong PIN"),
-        Err(devspace_storage::VaultError::InvalidPin) => {
-            return Response::error(400, "the PIN must be 6 digits")
-        }
-        Err(e) => return Response::error(400, &e.to_string()),
+        Err(r) => return r,
     };
     match CredentialRepo::has_secret(ctx.conn, cid) {
         Ok(true) => {}
@@ -952,18 +1096,247 @@ fn reveal_credential(id: &str, req: &Request, ctx: &Context) -> Response {
     }
 }
 
-fn list_commit_links(ctx: &Context) -> Response {
-    let projects = match ProjectRepo::list(ctx.conn, true) {
-        Ok(p) => p,
+fn patch_credential(id: &str, req: &Request, ctx: &Context) -> Response {
+    let cid = CredentialId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    let patch = match body_object(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let ok = serde_json::json!({ "ok": true });
+    if let Some(kind_value) = patch.get("kind") {
+        let Some(label) = patch.get("label").and_then(Value::as_str) else {
+            return Response::error(400, "label is required with kind");
+        };
+        let Some(kind) = kind_value.as_str().and_then(parse_credential_kind) else {
+            return Response::error(
+                400,
+                "kind must be password, api_key, token, ssh_key or other",
+            );
+        };
+        let username = patch.get("username").and_then(Value::as_str).unwrap_or("");
+        let host = patch.get("host").and_then(Value::as_str).unwrap_or("");
+        match CredentialRepo::update_meta(ctx.conn, cid, label, kind, username, host) {
+            Ok(true) => Response::json(200, &ok),
+            Ok(false) => Response::error(404, "credential not found"),
+            Err(e) => validation_error(e),
+        }
+    } else if let Some(label) = patch.get("label").and_then(Value::as_str) {
+        // Label only: rename a `.env` block (or turn the default into a named one).
+        match CredentialRepo::update_env_block_label(ctx.conn, cid, label) {
+            Ok(true) => Response::json(200, &ok),
+            Ok(false) => Response::error(404, "credential not found"),
+            Err(e) => validation_error(e),
+        }
+    } else {
+        Response::error(400, "nothing to update")
+    }
+}
+
+fn put_credential_secret(id: &str, req: &Request, ctx: &Context) -> Response {
+    let cid = CredentialId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    let patch = match body_object(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(value) = patch.get("value").and_then(Value::as_str) else {
+        return Response::error(400, "body must contain a string `value`");
+    };
+    let vault = match unlocked_vault(ctx, req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match CredentialRepo::replace_value(ctx.conn, &vault, cid, value) {
+        Ok(true) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Ok(false) => Response::error(404, "credential not found"),
+        Err(e) => validation_error(e),
+    }
+}
+
+fn delete_credential(id: &str, ctx: &Context) -> Response {
+    let cid = CredentialId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    match CredentialRepo::delete(ctx.conn, cid) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn vault_status(ctx: &Context) -> Response {
+    match VaultRepo::load(ctx.conn) {
+        Ok(record) => Response::json(200, &serde_json::json!({ "hasPin": record.is_some() })),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn vault_create(req: &Request, ctx: &Context) -> Response {
+    let dto: PinDto = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (record, _vault) = match devspace_storage::VaultRecord::create(&dto.pin) {
+        Ok(v) => v,
+        Err(e) => return Response::error(400, &e.to_string()),
+    };
+    match VaultRepo::create(ctx.conn, &record) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(e @ devspace_storage::StorageError::Domain(_)) => Response::error(409, &e.to_string()),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn vault_unlock(req: &Request, ctx: &Context) -> Response {
+    let dto: PinDto = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let record = match VaultRepo::load(ctx.conn) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Response::error(409, "no vault PIN has been set yet; choose one first"),
         Err(e) => return storage_error(e),
+    };
+    match record.unlock(&dto.pin) {
+        Ok(_) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(devspace_storage::VaultError::WrongPin) => Response::error(403, "wrong PIN"),
+        Err(devspace_storage::VaultError::InvalidPin) => {
+            Response::error(400, "the PIN must be 6 digits")
+        }
+        Err(e) => Response::error(400, &e.to_string()),
+    }
+}
+
+fn list_commit_links(req: &Request, ctx: &Context) -> Response {
+    let projects = match req.query("projectId") {
+        Some(id) => match project_of(ctx, id) {
+            Ok(p) => vec![p],
+            Err(r) => return r,
+        },
+        None => match ProjectRepo::list(ctx.conn, true) {
+            Ok(p) => p,
+            Err(e) => return storage_error(e),
+        },
     };
     let mut out: Vec<CommitLinkDto> = Vec::new();
     for p in &projects {
-        if let Ok(links) = CommitLinkRepo::list_for_project(ctx.conn, p.id) {
-            out.extend(links.iter().map(CommitLinkDto::from));
+        match CommitLinkRepo::list_for_project(ctx.conn, p.id) {
+            Ok(links) => out.extend(links.iter().map(CommitLinkDto::from)),
+            Err(e) => return storage_error(e),
         }
     }
     Response::json(200, &out)
+}
+
+fn create_commit_links(req: &Request, ctx: &Context) -> Response {
+    let dtos: Vec<CommitLinkDto> = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut links = Vec::with_capacity(dtos.len());
+    for dto in &dtos {
+        let id = match id_of(&dto.id) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let task = TaskId(match id_of(&dto.task_id) {
+            Ok(v) => v,
+            Err(r) => return r,
+        });
+        let repo = RepoId(match id_of(&dto.repo_id) {
+            Ok(v) => v,
+            Err(r) => return r,
+        });
+        let created = if dto.created_at > 0 {
+            dto.created_at
+        } else {
+            ctx.now
+        };
+        let mut link =
+            match CommitLink::new(CommitLinkId(id), task, repo, dto.hash.clone(), created) {
+                Ok(l) => l,
+                Err(e) => return Response::error(400, &e.to_string()),
+            };
+        link.status = match parse_link_status(&dto.status) {
+            Some(s) => s,
+            None => return Response::error(400, "unknown commit link status"),
+        };
+        link.note = dto.note.clone();
+        link.patch_id = dto.patch_id.clone();
+        links.push(link);
+    }
+    match CommitLinkRepo::insert_skipping_existing(ctx.conn, &links) {
+        Ok(created) => Response::json(200, &serde_json::json!({ "created": created })),
+        Err(devspace_storage::StorageError::CommitLink(e)) => Response::error(400, &e.to_string()),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn patch_commit_link(id: &str, req: &Request, ctx: &Context) -> Response {
+    let cid = CommitLinkId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    let patch = match body_object(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut kept = true;
+    if let Some(v) = patch.get("hash") {
+        let Some(hash) = v.as_str() else {
+            return Response::error(400, "hash must be a string");
+        };
+        let patch_id = patch.get("patchId").and_then(Value::as_str).unwrap_or("");
+        match CommitLinkRepo::relink(ctx.conn, cid, hash, patch_id) {
+            Ok(true) => {}
+            Ok(false) => kept = false,
+            Err(e) => return storage_error(e),
+        }
+    }
+    if patch.contains_key("status") || patch.contains_key("note") {
+        if !kept {
+            // relink dropped the link because the task already has the new commit.
+            return Response::json(200, &serde_json::json!({ "ok": true, "kept": false }));
+        }
+        let existing = match CommitLinkRepo::get(ctx.conn, cid) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Response::error(404, "commit link not found"),
+            Err(e) => return storage_error(e),
+        };
+        let status = match patch.get("status") {
+            None => existing.status,
+            Some(v) => match v.as_str().and_then(parse_link_status) {
+                Some(s) => s,
+                None => return Response::error(400, "unknown commit link status"),
+            },
+        };
+        let note: Option<&str> = match patch.get("note") {
+            None => existing.note.as_deref(),
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Response::error(400, "note must be a string or null"),
+        };
+        if let Err(e) = CommitLinkRepo::update_status_and_note(ctx.conn, cid, status, note) {
+            return storage_error(e);
+        }
+    }
+    Response::json(200, &serde_json::json!({ "ok": true, "kept": kept }))
+}
+
+fn delete_commit_link(id: &str, ctx: &Context) -> Response {
+    let cid = CommitLinkId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    match CommitLinkRepo::delete(ctx.conn, cid) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(e) => storage_error(e),
+    }
 }
 
 fn list_timesheet(id: &str, req: &Request, ctx: &Context) -> Response {
@@ -1000,6 +1373,645 @@ fn list_timesheet(id: &str, req: &Request, ctx: &Context) -> Response {
     Response::json(200, &dtos)
 }
 
+// ---- project folder, repos ----
+
+fn get_project_folder(id: &str, ctx: &Context) -> Response {
+    let project = match project_of(ctx, id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match ProjectFolderRepo::get(ctx.conn, project.id) {
+        Ok(path) => Response::json(200, &serde_json::json!({ "path": path })),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn put_project_folder(id: &str, req: &Request, ctx: &Context) -> Response {
+    let project = match project_of(ctx, id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let patch = match body_object(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(path) = patch.get("path").and_then(Value::as_str) else {
+        return Response::error(400, "body must contain a string `path`");
+    };
+    match ProjectFolderRepo::set(ctx.conn, project.id, path) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "path": path })),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn delete_project_folder(id: &str, ctx: &Context) -> Response {
+    let project = match project_of(ctx, id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match ProjectFolderRepo::clear(ctx.conn, project.id) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn create_repo(project_id: &str, req: &Request, ctx: &Context) -> Response {
+    let project = match project_of(ctx, project_id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let dto: RepoDto = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = match id_of(&dto.id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let repo = match Repo::new(RepoId(id), project.id, dto.path, dto.name) {
+        Ok(r) => r,
+        Err(e) => return Response::error(400, &e.to_string()),
+    };
+    match RepoRepo::insert(ctx.conn, &repo) {
+        Ok(()) => Response::json(201, &RepoDto::from(&repo)),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn delete_repo(id: &str, ctx: &Context) -> Response {
+    let rid = RepoId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    match RepoRepo::delete(ctx.conn, rid) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(e) => storage_error(e),
+    }
+}
+
+// ---- single note, attachment upload and content ----
+
+fn get_note(id: &str, ctx: &Context) -> Response {
+    let nid = NoteId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    match NoteRepo::get(ctx.conn, nid) {
+        Ok(Some(note)) => Response::json(
+            200,
+            &NoteDto::from_note(&note, read_body_text(ctx.objects, &note.file_path)),
+        ),
+        Ok(None) => Response::error(404, "note not found"),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn delete_note(id: &str, ctx: &Context) -> Response {
+    let nid = NoteId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    let note = match NoteRepo::get(ctx.conn, nid) {
+        Ok(Some(n)) => n,
+        Ok(None) => return Response::error(404, "note not found"),
+        Err(e) => return storage_error(e),
+    };
+    if let Err(e) = NoteRepo::delete(ctx.conn, nid) {
+        return storage_error(e);
+    }
+    let _ = ctx.objects.delete(&note.file_path);
+    Response::json(200, &serde_json::json!({ "ok": true }))
+}
+
+fn upload_attachment(project_id: &str, req: &Request, ctx: &Context) -> Response {
+    let project = match project_of(ctx, project_id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let id = match req.query("id").map(id_of) {
+        Some(Ok(v)) => v,
+        Some(Err(r)) => return r,
+        None => return Response::error(400, "id query parameter is required"),
+    };
+    let Some(name) = req.query("name") else {
+        return Response::error(400, "name query parameter is required");
+    };
+    let task_id = match req.query("taskId") {
+        Some(text) => {
+            let tid = TaskId(match id_of(text) {
+                Ok(v) => v,
+                Err(r) => return r,
+            });
+            match TaskRepo::get(ctx.conn, tid) {
+                Ok(Some(task)) if task.project_id == project.id => Some(tid),
+                Ok(Some(_)) => return Response::error(400, "task belongs to another project"),
+                Ok(None) => return Response::error(400, "task not found"),
+                Err(e) => return storage_error(e),
+            }
+        }
+        None => None,
+    };
+    let key = object_key(&project.name, "attachments", &sanitize_file_name(name));
+    let size = req.body.len() as u64;
+    let mut reader = req.body.as_slice();
+    if let Err(e) = ctx.objects.put(&key, &mut reader, size) {
+        return storage_error(e);
+    }
+    let mut attachment = match Attachment::new(
+        AttachmentId(id),
+        project.id,
+        name.to_owned(),
+        key.clone(),
+        false,
+        ctx.now,
+    ) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = ctx.objects.delete(&key);
+            return Response::error(400, &e.to_string());
+        }
+    };
+    attachment.task_id = task_id;
+    if let Err(e) = AttachmentRepo::insert(ctx.conn, &attachment, size) {
+        let _ = ctx.objects.delete(&key);
+        return storage_error(e);
+    }
+    Response::json(
+        201,
+        &AttachmentDto {
+            id: attachment.id.0.to_string(),
+            project_id: attachment.project_id.0.to_string(),
+            task_id: attachment.task_id.map(|t| t.0.to_string()),
+            name: attachment.name.clone(),
+            object_key: Some(attachment.file_path.clone()),
+            size_bytes: size,
+            is_linked: false,
+            created_at: attachment.created_at,
+        },
+    )
+}
+
+fn delete_attachment(id: &str, ctx: &Context) -> Response {
+    let aid = AttachmentId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    let attachment = match AttachmentRepo::get(ctx.conn, aid) {
+        Ok(Some(a)) => a,
+        Ok(None) => return Response::error(404, "attachment not found"),
+        Err(e) => return storage_error(e),
+    };
+    if let Err(e) = AttachmentRepo::delete(ctx.conn, aid) {
+        return storage_error(e);
+    }
+    let _ = ctx.objects.delete(&attachment.file_path);
+    Response::json(200, &serde_json::json!({ "ok": true }))
+}
+
+fn attachment_content(id: &str, ctx: &Context) -> Response {
+    let aid = AttachmentId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    let attachment = match AttachmentRepo::get(ctx.conn, aid) {
+        Ok(Some(a)) => a,
+        Ok(None) => return Response::error(404, "attachment not found"),
+        Err(e) => return storage_error(e),
+    };
+    let Ok(mut reader) = ctx.objects.get(&attachment.file_path) else {
+        return Response::error(404, "attachment contents not found");
+    };
+    let mut bytes = Vec::new();
+    if reader.read_to_end(&mut bytes).is_err() {
+        return Response::error(500, "could not read the attachment");
+    }
+    Response::bytes(200, "application/octet-stream", bytes)
+}
+
+// ---- issue links ----
+
+fn list_issue_links(id: &str, ctx: &Context) -> Response {
+    let project = match project_of(ctx, id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match IssueLinkRepo::list_for_project(ctx.conn, project.id) {
+        Ok(links) => Response::json(
+            200,
+            &links.iter().map(IssueLinkDto::from).collect::<Vec<_>>(),
+        ),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn put_issue_link(id: &str, req: &Request, ctx: &Context) -> Response {
+    let tid = TaskId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    match TaskRepo::get(ctx.conn, tid) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Response::error(404, "task not found"),
+        Err(e) => return storage_error(e),
+    }
+    let dto: IssueLinkDto = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let repo = RepoId(match id_of(&dto.repo_id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    let link = IssueLink {
+        task_id: tid,
+        repo_id: repo,
+        number: dto.number,
+        issue_id: dto.issue_id,
+        remote_updated: dto.remote_updated.clone(),
+    };
+    match IssueLinkRepo::set(ctx.conn, &link) {
+        Ok(()) => Response::json(200, &IssueLinkDto::from(&link)),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn patch_issue_link(id: &str, req: &Request, ctx: &Context) -> Response {
+    let tid = TaskId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    let patch = match body_object(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(remote_updated) = patch.get("remoteUpdated").and_then(Value::as_str) else {
+        return Response::error(400, "body must contain a string `remoteUpdated`");
+    };
+    match IssueLinkRepo::set_remote_updated(ctx.conn, tid, remote_updated) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn delete_issue_link(id: &str, ctx: &Context) -> Response {
+    let tid = TaskId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    match IssueLinkRepo::remove(ctx.conn, tid) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(e) => storage_error(e),
+    }
+}
+
+// ---- run commands ----
+
+fn build_run_command(dto: &RunCommandDto, project: ProjectId) -> Result<RunCommand, String> {
+    let id = dto
+        .id
+        .parse::<i64>()
+        .map_err(|_| "run-command id must be a number".to_owned())?;
+    let mut command = RunCommand::new(
+        RunCommandId(id),
+        project,
+        dto.name.trim(),
+        dto.command.trim(),
+    )
+    .map_err(|e| e.to_string())?;
+    command.cwd = dto
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(command)
+}
+
+fn list_run_commands(id: &str, ctx: &Context) -> Response {
+    let project = match project_of(ctx, id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match RunCommandRepo::list_for_project(ctx.conn, project.id) {
+        Ok(cmds) => Response::json(
+            200,
+            &cmds.iter().map(RunCommandDto::from).collect::<Vec<_>>(),
+        ),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn create_run_command(req: &Request, ctx: &Context) -> Response {
+    let dto: RunCommandDto = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let project = match project_of(ctx, &dto.project_id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let command = match build_run_command(&dto, project.id) {
+        Ok(c) => c,
+        Err(message) => return Response::error(400, &message),
+    };
+    match RunCommandRepo::insert(ctx.conn, &command) {
+        Ok(()) => Response::json(201, &RunCommandDto::from(&command)),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn update_run_command(id: &str, req: &Request, ctx: &Context) -> Response {
+    let rid = RunCommandId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    let existing = match RunCommandRepo::get(ctx.conn, rid) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Response::error(404, "run command not found"),
+        Err(e) => return storage_error(e),
+    };
+    let mut dto: RunCommandDto = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    dto.id = existing.id.0.to_string();
+    let command = match build_run_command(&dto, existing.project_id) {
+        Ok(c) => c,
+        Err(message) => return Response::error(400, &message),
+    };
+    match RunCommandRepo::update(ctx.conn, &command) {
+        Ok(()) => Response::json(200, &RunCommandDto::from(&command)),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn delete_run_command(id: &str, ctx: &Context) -> Response {
+    let rid = RunCommandId(match id_of(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    });
+    match RunCommandRepo::delete(ctx.conn, rid) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(e) => storage_error(e),
+    }
+}
+
+// ---- palette search ----
+
+fn note_hit_dto(h: &devspace_storage::NoteHit) -> NoteHitDto {
+    NoteHitDto {
+        note_id: h.note_id.0.to_string(),
+        project_id: h.project_id.0.to_string(),
+        project_name: h.project_name.clone(),
+        task_id: h.task_id.map(|t| t.0.to_string()),
+        title: h.title.clone(),
+    }
+}
+
+fn search(req: &Request, ctx: &Context) -> Response {
+    let query = req.query("q").unwrap_or("");
+    let limit = req
+        .query("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(10)
+        .clamp(1, 200);
+    let note_text_limit = req
+        .query("noteTextLimit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(12)
+        .min(100);
+    let tasks = match TaskRepo::search_titles(ctx.conn, query, limit) {
+        Ok(hits) => hits,
+        Err(e) => return storage_error(e),
+    };
+    let notes = match NoteRepo::search_titles(ctx.conn, query, limit) {
+        Ok(hits) => hits,
+        Err(e) => return storage_error(e),
+    };
+    let skip: Vec<NoteId> = notes.iter().map(|h| h.note_id).collect();
+    let note_text =
+        match NoteRepo::search_contents(ctx.conn, ctx.objects, query, &skip, note_text_limit) {
+            Ok(hits) => hits,
+            Err(e) => return storage_error(e),
+        };
+    Response::json(
+        200,
+        &SearchDto {
+            tasks: tasks
+                .iter()
+                .map(|h| TaskHitDto {
+                    task_id: h.task_id.0.to_string(),
+                    project_id: h.project_id.0.to_string(),
+                    project_name: h.project_name.clone(),
+                    title: h.title.clone(),
+                })
+                .collect(),
+            notes: notes.iter().map(note_hit_dto).collect(),
+            note_text: note_text
+                .iter()
+                .map(|h| NoteTextHitDto {
+                    hit: note_hit_dto(&h.hit),
+                    snippet: h.snippet.clone(),
+                })
+                .collect(),
+        },
+    )
+}
+
+// ---- timesheet ----
+
+fn get_timesheet_settings(ctx: &Context) -> Response {
+    match TimesheetRepo::settings(ctx.conn) {
+        Ok(settings) => Response::json(200, &TimesheetSettingsDto::from(&settings)),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn put_timesheet_settings(req: &Request, ctx: &Context) -> Response {
+    let dto: TimesheetSettingsDto = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match TimesheetRepo::save_settings(ctx.conn, &dto.to_settings()) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn get_timesheet_month(month: &str, ctx: &Context) -> Response {
+    if !valid_month(month) {
+        return Response::error(400, "month must look like 2026-01");
+    }
+    let remarks = match TimesheetRepo::remarks(ctx.conn, month) {
+        Ok(r) => r,
+        Err(e) => return storage_error(e),
+    };
+    let projects = match ProjectRepo::list(ctx.conn, false) {
+        Ok(p) => p,
+        Err(e) => return storage_error(e),
+    };
+    let mut tables = Vec::with_capacity(projects.len());
+    for project in &projects {
+        let rows = match TimesheetRepo::rows(ctx.conn, project.id, month) {
+            Ok(r) => r,
+            Err(e) => return storage_error(e),
+        };
+        tables.push(TimesheetTableDto {
+            project_id: project.id.0.to_string(),
+            rows: rows.iter().map(TimesheetRowFullDto::from).collect(),
+        });
+    }
+    Response::json(
+        200,
+        &TimesheetMonthDto {
+            saved: remarks.is_some(),
+            remarks: remarks.unwrap_or_default(),
+            tables,
+        },
+    )
+}
+
+fn put_timesheet_month(month: &str, req: &Request, ctx: &Context) -> Response {
+    if !valid_month(month) {
+        return Response::error(400, "month must look like 2026-01");
+    }
+    let value: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(_) => return Response::error(400, "body must be valid JSON in the expected shape"),
+    };
+    let remarks = value.get("remarks").and_then(Value::as_str).unwrap_or("");
+    let Some(tables_value) = value.get("tables") else {
+        return Response::error(400, "body must contain `tables`");
+    };
+    let tables_dto: Vec<TimesheetTableDto> = match serde_json::from_value(tables_value.clone()) {
+        Ok(v) => v,
+        Err(_) => return Response::error(400, "body must be valid JSON in the expected shape"),
+    };
+    let mut tables: Vec<(ProjectId, Vec<TimesheetRow>)> = Vec::with_capacity(tables_dto.len());
+    for table in &tables_dto {
+        let project = ProjectId(match id_of(&table.project_id) {
+            Ok(v) => v,
+            Err(r) => return r,
+        });
+        tables.push((
+            project,
+            table.rows.iter().map(TimesheetRowFullDto::to_row).collect(),
+        ));
+    }
+    match TimesheetRepo::save_month(ctx.conn, month, remarks, &tables) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(e) => storage_error(e),
+    }
+}
+
+// ---- the HTTP loop (shared with tests) ----
+
+fn system_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+struct Shared {
+    storage: Storage,
+    user_id: i64,
+    token: Secret<String>,
+}
+
+/// Serves the API on an already-bound `tiny_http::Server` for the account
+/// `user_id`. Each request is handled on its own thread and opens its own
+/// connection and object store. Never logs headers, bodies, tokens or PINs.
+/// Runs until the process exits (or the server is closed in tests).
+pub fn serve_on(
+    server: Arc<tiny_http::Server>,
+    storage: Storage,
+    user_id: i64,
+    token: Secret<String>,
+) -> ! {
+    let shared = Arc::new(Shared {
+        storage,
+        user_id,
+        token,
+    });
+    loop {
+        match server.recv() {
+            Ok(request) => {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || serve_request(&shared, request));
+            }
+            Err(e) => tracing::warn!(error = %e, "could not accept a connection"),
+        }
+    }
+}
+
+fn body_limit(req: &Request) -> usize {
+    if req.method == "POST"
+        && req.segments.len() == 3
+        && req.segments[0] == "projects"
+        && req.segments[2] == "attachments"
+    {
+        MAX_UPLOAD_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
+}
+
+fn serve_request(shared: &Shared, mut request: tiny_http::Request) {
+    let method = request.method().as_str().to_ascii_uppercase();
+    let url = request.url().to_owned();
+    let headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .map(|h| {
+            (
+                h.field.as_str().as_str().to_lowercase(),
+                h.value.as_str().to_owned(),
+            )
+        })
+        .collect();
+    let probe = Request::new(&method, &url, Vec::new(), Vec::new());
+    let limit = body_limit(&probe);
+    if request.body_length().is_some_and(|len| len > limit) {
+        respond(request, Response::error(413, "request body too large"));
+        return;
+    }
+    let mut body = Vec::new();
+    let read = request
+        .as_reader()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut body);
+    if read.is_err() || body.len() > limit {
+        respond(request, Response::error(413, "request body too large"));
+        return;
+    }
+    let req = Request::new(&method, &url, headers, body);
+    let resp = dispatch(
+        &req,
+        shared.token.as_str(),
+        &*shared.storage.objects,
+        shared.user_id,
+        system_now(),
+        || shared.storage.connect_as(shared.user_id),
+    );
+    tracing::info!(method = %req.method, path = %req.path, status = resp.status, "request");
+    respond(request, resp);
+}
+
+fn respond(request: tiny_http::Request, resp: Response) {
+    let mut response = match resp.binary {
+        Some(bytes) => tiny_http::Response::from_data(bytes),
+        None => tiny_http::Response::from_string(resp.body),
+    }
+    .with_status_code(resp.status);
+    if let Ok(header) =
+        tiny_http::Header::from_bytes(&b"Content-Type"[..], resp.content_type.as_bytes())
+    {
+        response.add_header(header);
+    }
+    let _ = request.respond(response);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,10 +2019,15 @@ mod tests {
     use std::sync::Arc;
 
     fn ctx_parts<'a>(conn: &'a Connection, objects: &'a dyn ObjectStore) -> Context<'a> {
+        let user_id = UserRepo::find_by_email(conn, "test@example.com")
+            .unwrap()
+            .unwrap()
+            .id;
         Context {
             conn,
             objects,
             now: 1_800_000_000,
+            user_id,
         }
     }
 
@@ -1077,7 +2094,7 @@ mod tests {
         let store: &dyn ObjectStore = &objects;
 
         let health_req = req("GET", "/health", "");
-        let health_resp = dispatch(&health_req, token, store, 5, || {
+        let health_resp = dispatch(&health_req, token, store, 1, 5, || {
             Err(devspace_storage::StorageError::Domain(anyhow::anyhow!(
                 "health must not connect"
             )))
@@ -1086,7 +2103,7 @@ mod tests {
         assert_eq!(json_body(&health_resp)["ok"], true);
 
         let no_token = req("GET", "/projects?includeArchived=true", "");
-        let denied = dispatch(&no_token, token, store, 5, || {
+        let denied = dispatch(&no_token, token, store, 1, 5, || {
             Err(devspace_storage::StorageError::Domain(anyhow::anyhow!(
                 "unauthorized requests must not connect"
             )))
@@ -1100,7 +2117,7 @@ mod tests {
             "",
         );
         // A failing connector surfaces as 500 without leaking details.
-        let no_db = dispatch(&ok, token, store, 5, || {
+        let no_db = dispatch(&ok, token, store, 1, 5, || {
             Err(devspace_storage::StorageError::Domain(anyhow::anyhow!(
                 "internal detail that must not reach the client"
             )))
@@ -1109,7 +2126,7 @@ mod tests {
         assert!(!no_db.body.contains("internal detail"));
 
         // With a scoped connection the route runs normally.
-        let works = dispatch(&ok, token, store, 5, || {
+        let works = dispatch(&ok, token, store, 1, 5, || {
             let conn = scratch_connection();
             Ok(conn)
         });
@@ -1464,5 +2481,271 @@ mod tests {
         let links = handle(&req("GET", "/commit-links", ""), &c);
         assert_eq!(links.status, 200);
         assert_eq!(json_body(&links).as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn desktop_endpoints_round_trip() {
+        let conn = scratch_connection();
+        let objects = MemoryObjectStore::default();
+        let c = ctx_parts(&conn, &objects);
+        assert_eq!(
+            handle(&req("POST", "/projects", r#"{"id":"1","name":"P"}"#), &c).status,
+            201
+        );
+
+        // Account.
+        let me = handle(&req("GET", "/me", ""), &c);
+        assert_eq!(me.status, 200);
+        assert_eq!(json_body(&me)["email"], "test@example.com");
+
+        // Repos and project folder.
+        let repo = handle(
+            &req(
+                "POST",
+                "/projects/1/repos",
+                r#"{"id":"5","projectId":"1","name":"app","path":"/work/app"}"#,
+            ),
+            &c,
+        );
+        assert_eq!(repo.status, 201, "{}", repo.body);
+        let repos = json_body(&handle(&req("GET", "/projects/1/repos", ""), &c));
+        assert_eq!(repos[0]["path"], "/work/app");
+        assert_eq!(
+            handle(&req("PUT", "/projects/1/folder", r#"{"path":"/work"}"#), &c).status,
+            200
+        );
+        assert_eq!(
+            json_body(&handle(&req("GET", "/projects/1/folder", ""), &c))["path"],
+            "/work"
+        );
+        assert_eq!(
+            handle(&req("DELETE", "/projects/1/folder", ""), &c).status,
+            200
+        );
+        assert!(json_body(&handle(&req("GET", "/projects/1/folder", ""), &c))["path"].is_null());
+
+        // Tasks, issue links, commit links.
+        assert_eq!(
+            handle(
+                &req(
+                    "POST",
+                    "/tasks",
+                    r#"{"id":"2","projectId":"1","title":"Work item"}"#
+                ),
+                &c
+            )
+            .status,
+            201
+        );
+        let link = handle(
+            &req(
+                "PUT",
+                "/tasks/2/issue-link",
+                r#"{"taskId":"2","repoId":"5","number":7,"issueId":700,"remoteUpdated":"t1"}"#,
+            ),
+            &c,
+        );
+        assert_eq!(link.status, 200, "{}", link.body);
+        let links = json_body(&handle(&req("GET", "/projects/1/issue-links", ""), &c));
+        assert_eq!(links[0]["number"], 7);
+        assert_eq!(
+            handle(
+                &req("PATCH", "/tasks/2/issue-link", r#"{"remoteUpdated":"t2"}"#),
+                &c
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            json_body(&handle(&req("GET", "/projects/1/issue-links", ""), &c))[0]["remoteUpdated"],
+            "t2"
+        );
+        assert_eq!(
+            handle(&req("DELETE", "/tasks/2/issue-link", ""), &c).status,
+            200
+        );
+        assert_eq!(
+            json_body(&handle(&req("GET", "/projects/1/issue-links", ""), &c))
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let created = handle(
+            &req(
+                "POST",
+                "/commit-links",
+                r#"[{"id":"40","taskId":"2","repoId":"5","hash":"abc1234","status":"linked","note":null,"createdAt":10}]"#,
+            ),
+            &c,
+        );
+        assert_eq!(created.status, 200, "{}", created.body);
+        assert_eq!(json_body(&created)["created"], 1);
+        let again = handle(
+            &req(
+                "POST",
+                "/commit-links",
+                r#"[{"id":"41","taskId":"2","repoId":"5","hash":"abc1234","status":"linked"}]"#,
+            ),
+            &c,
+        );
+        assert_eq!(json_body(&again)["created"], 0, "existing link skipped");
+        let listed = json_body(&handle(&req("GET", "/commit-links?projectId=1", ""), &c));
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        let patched = handle(
+            &req(
+                "PATCH",
+                "/commit-links/40",
+                r#"{"status":"deployed","note":"shipped"}"#,
+            ),
+            &c,
+        );
+        assert_eq!(patched.status, 200, "{}", patched.body);
+        let relinked = handle(
+            &req(
+                "PATCH",
+                "/commit-links/40",
+                r#"{"hash":"def5678","patchId":"pid"}"#,
+            ),
+            &c,
+        );
+        assert_eq!(json_body(&relinked)["kept"], true);
+        assert_eq!(
+            handle(&req("DELETE", "/commit-links/40", ""), &c).status,
+            200
+        );
+
+        // Run commands.
+        let cmd = handle(
+            &req(
+                "POST",
+                "/run-commands",
+                r#"{"id":"30","projectId":"1","name":"dev","command":"cargo run","cwd":null}"#,
+            ),
+            &c,
+        );
+        assert_eq!(cmd.status, 201, "{}", cmd.body);
+        let cmd_update = handle(
+            &req(
+                "PATCH",
+                "/run-commands/30",
+                r#"{"id":"30","projectId":"1","name":"serve","command":"cargo run -- serve","cwd":"sub"}"#,
+            ),
+            &c,
+        );
+        assert_eq!(cmd_update.status, 200, "{}", cmd_update.body);
+        let cmds = json_body(&handle(&req("GET", "/projects/1/run-commands", ""), &c));
+        assert_eq!(cmds[0]["name"], "serve");
+        assert_eq!(cmds[0]["cwd"], "sub");
+        assert_eq!(
+            handle(&req("DELETE", "/run-commands/30", ""), &c).status,
+            200
+        );
+
+        // Attachment upload, download and delete (raw bytes, not JSON).
+        let upload = Request::new(
+            "POST",
+            "/projects/1/attachments?id=50&name=hello%20world.txt&taskId=2",
+            Vec::new(),
+            b"hello bytes".to_vec(),
+        );
+        let uploaded = handle(&upload, &c);
+        assert_eq!(uploaded.status, 201, "{}", uploaded.body);
+        let att = json_body(&uploaded);
+        assert_eq!(att["name"], "hello world.txt");
+        assert_eq!(att["sizeBytes"], 11);
+        let content = handle(&req("GET", "/attachments/50/content", ""), &c);
+        assert_eq!(content.status, 200);
+        assert_eq!(content.binary.as_deref(), Some(&b"hello bytes"[..]));
+        assert_eq!(
+            handle(&req("DELETE", "/attachments/50", ""), &c).status,
+            200
+        );
+        assert_eq!(
+            handle(&req("GET", "/attachments/50/content", ""), &c).status,
+            404
+        );
+
+        // Notes: get, search titles and bodies, delete.
+        let note = handle(
+            &req(
+                "POST",
+                "/notes",
+                r#"{"id":"60","projectId":"1","title":"Mobile checklist","body":"ride a unicycle"}"#,
+            ),
+            &c,
+        );
+        assert_eq!(note.status, 201, "{}", note.body);
+        assert_eq!(
+            json_body(&handle(&req("GET", "/notes/60", ""), &c))["body"],
+            "ride a unicycle"
+        );
+        let by_title = json_body(&handle(&req("GET", "/search?q=Mobile", ""), &c));
+        assert_eq!(by_title["notes"].as_array().unwrap().len(), 1);
+        let by_body = json_body(&handle(&req("GET", "/search?q=unicycle", ""), &c));
+        assert_eq!(by_body["noteText"].as_array().unwrap().len(), 1);
+        assert_eq!(by_body["noteText"][0]["hit"]["noteId"], "60");
+        assert_eq!(handle(&req("DELETE", "/notes/60", ""), &c).status, 200);
+        assert_eq!(handle(&req("GET", "/notes/60", ""), &c).status, 404);
+
+        // Timesheet settings and a month with rows and commit snapshots.
+        let settings = handle(
+            &req(
+                "PUT",
+                "/timesheet/settings",
+                r#"{"name":"Ann","role":"Dev","title":"Report","authors":"ann","minRows":4,"estBase":1.0,"estLineFactor":0.1,"estPerExtraCommit":0.2,"estPerExtraDay":0.3,"estMaxPerDay":5.0}"#,
+            ),
+            &c,
+        );
+        assert_eq!(settings.status, 200, "{}", settings.body);
+        assert_eq!(
+            json_body(&handle(&req("GET", "/timesheet/settings", ""), &c))["role"],
+            "Dev"
+        );
+        let month = handle(
+            &req(
+                "PUT",
+                "/timesheet/months/2026-01",
+                r#"{"remarks":"note","tables":[{"projectId":"1","rows":[{"key":"DEV-1","title":"Work","dateFrom":"2026-01-02","dateTo":"2026-01-03","hours":2.5,"auto":false,"source":"manual","commits":[{"repo":"r","hash":"abc1234","subject":"s","date":"2026-01-02","lines":10}]}]}]}"#,
+            ),
+            &c,
+        );
+        assert_eq!(month.status, 200, "{}", month.body);
+        let loaded = json_body(&handle(&req("GET", "/timesheet/months/2026-01", ""), &c));
+        assert_eq!(loaded["saved"], true);
+        assert_eq!(loaded["remarks"], "note");
+        assert_eq!(loaded["tables"][0]["rows"][0]["commits"][0]["lines"], 10);
+        assert_eq!(loaded["tables"][0]["rows"][0]["hours"], 2.5);
+    }
+
+    #[test]
+    fn vault_create_and_unlock_over_http() {
+        let conn = scratch_connection();
+        let objects = MemoryObjectStore::default();
+        let c = ctx_parts(&conn, &objects);
+        assert_eq!(
+            json_body(&handle(&req("GET", "/vault", ""), &c))["hasPin"],
+            false
+        );
+        let created = handle(&req("POST", "/vault", r#"{"pin":"123456"}"#), &c);
+        assert_eq!(created.status, 200, "{}", created.body);
+        assert_eq!(
+            json_body(&handle(&req("GET", "/vault", ""), &c))["hasPin"],
+            true
+        );
+        assert_eq!(
+            handle(&req("POST", "/vault/unlock", r#"{"pin":"123456"}"#), &c).status,
+            200
+        );
+        assert_eq!(
+            handle(&req("POST", "/vault/unlock", r#"{"pin":"000000"}"#), &c).status,
+            403
+        );
+        assert_eq!(
+            handle(&req("POST", "/vault", r#"{"pin":"123456"}"#), &c).status,
+            409,
+            "a second PIN is refused"
+        );
     }
 }

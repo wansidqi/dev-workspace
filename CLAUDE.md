@@ -12,7 +12,7 @@ Guidance for Claude when working in this repository.
 - **Credentials key:** derived with Argon2id from a 6-digit PIN (`vault.rs`; the user's choice over a passphrase), never stored; this replaces the keychain master key. The salt and check value are in the `vault` table. Credentials imported from SQLite must be typed again.
 - **Per machine:** `repo_paths` and `project_folders`.
 - MySQL will not cascade more than 15 levels: delete task trees through `TaskRepo` / `ProjectRepo`.
-- **HTTP API:** `crates/server` (`devspace-server` binary) exposes the same storage over JSON HTTP for the mobile companion in `mobile/` and any other client. Configured by `api_bind`, `api_user` (email or Google subject id the token acts as) and `api_token` in `storage.txt`/`.env` or the keychain (account `api_token`). `X-Vault-Pin` header unlocks one reveal; credentials created over HTTP are metadata-only. Desktop still calls `storage` directly.
+- **HTTP API:** `crates/server` (`devspace-server` binary) is now the only process that touches MySQL and object storage. It exposes the storage layer over JSON HTTP for the desktop app (`crates/api`, `devspace-api` client; `AppState` in `crates/app/src/state.rs` uses it for every read and write) and the mobile companion in `mobile/`. Configured by `api_bind` (default `127.0.0.1:8787`), `api_url` (client base URL, defaults to `http://127.0.0.1:<port of api_bind>`), `api_user` (email or Google subject id the token acts as) and `api_token` in `storage.txt`/`.env` or the keychain (account `api_token`). `X-Vault-Pin` header unlocks one vault operation (create, reveal, replace value, add credential with a secret); the server derives the key per request. Desktop sign-in is now "who does the token belong to" (`GET /me`), not Google OAuth. App tests start an in-process server against a scratch database (`crates/storage::scratch_storage` + `devspace_server::serve_on`).
 - **Tests** need a real MySQL: `scripts/test.sh` (each test gets a throwaway database).
 - SQLite (`migrations.rs`, `sqlite_import.rs`) remains only for the one-time import (`examples/mysql_init.rs`).
 - **Not done:** backup/export/import, a connection settings screen, database and storage calls off the UI thread, changing the vault PIN, resetting a repo path.
@@ -84,7 +84,8 @@ Suggested layout:
 ├── crates/
 │   ├── core/        # domain models, rules, no UI
 │   ├── storage/     # MySQL + object storage repos, migrations, vault crypto
-│   ├── server/      # HTTP JSON API over storage (devspace-server), shared by mobile
+│   ├── api/         # HTTP client + wire DTOs (devspace-api), used by app and server
+│   ├── server/      # HTTP JSON API over storage (devspace-server); desktop and mobile use it
 │   ├── git/         # git2 wrapper, commit linking, patch-id
 │   ├── github/      # optional GitHub client (device flow, PRs, checks); ureq, no tokio
 │   ├── terminal/    # pty + alacritty_terminal wrapper

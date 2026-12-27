@@ -4,7 +4,6 @@
 use super::AppState;
 use devspace_core::{ProjectId, RunCommand, RunCommandId};
 use devspace_storage::new_id;
-use devspace_storage::RunCommandRepo;
 use std::path::PathBuf;
 
 impl AppState {
@@ -15,8 +14,7 @@ impl AppState {
             self.run_commands.clear();
             return;
         };
-        self.run_commands =
-            RunCommandRepo::list_for_project(&self.conn, project).unwrap_or_default();
+        self.run_commands = self.api.list_run_commands(project).unwrap_or_default();
     }
 
     /// Builds a validated command: name and command text are trimmed (the
@@ -46,7 +44,7 @@ impl AppState {
         let project = self.selected_project.ok_or("no project selected")?;
         let id = RunCommandId(new_id());
         let cmd = Self::build_run_command(id, project, name, command, cwd)?;
-        RunCommandRepo::insert(&self.conn, &cmd).map_err(|e| e.to_string())?;
+        self.api.insert_run_command(&cmd).map_err(|e| e.message)?;
         self.run_commands.push(cmd);
         Ok(id)
     }
@@ -66,14 +64,14 @@ impl AppState {
             .position(|c| c.id == id)
             .ok_or("run command not found")?;
         let cmd = Self::build_run_command(id, project, name, command, cwd)?;
-        RunCommandRepo::update(&self.conn, &cmd).map_err(|e| e.to_string())?;
+        self.api.update_run_command(&cmd).map_err(|e| e.message)?;
         self.run_commands[pos] = cmd;
         Ok(())
     }
 
     /// Deletes a run command of the selected project.
     pub fn delete_run_command(&mut self, id: RunCommandId) {
-        if RunCommandRepo::delete(&self.conn, id).is_ok() {
+        if self.api.delete_run_command(id).is_ok() {
             self.run_commands.retain(|c| c.id != id);
         }
     }
@@ -100,25 +98,18 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devspace_storage::{scratch_connection, WorkspacePaths};
+    use crate::test_support::TestServer;
 
-    fn state() -> AppState {
-        let conn = scratch_connection();
-        // Run commands never touch the workspace files, so this path is
-        // never created.
-        let root = std::env::temp_dir().join("devspace-run-commands-test-unused");
-        let mut state = AppState::new(
-            conn,
-            WorkspacePaths::new(root),
-            std::sync::Arc::new(devspace_storage::MemoryObjectStore::default()),
-        );
+    fn state(server: &TestServer) -> AppState {
+        let mut state = server.state();
         state.create_project("P");
         state
     }
 
     #[test]
     fn create_trims_validates_and_survives_reselect() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = state(&server);
         assert!(state.create_run_command("  ", "cargo run", "").is_err());
         assert!(state.create_run_command("run", "   ", "").is_err());
         let id = state
@@ -138,7 +129,8 @@ mod tests {
 
     #[test]
     fn update_and_delete_persist_and_are_per_project() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = state(&server);
         let id = state.create_run_command("a", "echo a", "").unwrap();
         state.update_run_command(id, "b", "echo b", " /x ").unwrap();
         assert!(state.update_run_command(id, "", "echo b", "").is_err());
@@ -158,7 +150,8 @@ mod tests {
 
     #[test]
     fn cwd_defaults_to_the_terminal_directory_and_resolves_relative_paths() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = state(&server);
         let id = state.create_run_command("a", "echo a", "").unwrap();
         let cmd = state.run_commands.iter().find(|c| c.id == id).unwrap();
         assert_eq!(state.run_command_cwd(cmd), state.terminal_cwd());

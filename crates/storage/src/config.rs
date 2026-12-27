@@ -8,6 +8,10 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+
+/// Counter for throwaway test database names; shared by every scratch helper
+/// in this file so names never collide within one test process.
+static SCRATCH_COUNTER: AtomicI64 = AtomicI64::new(0);
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
@@ -52,6 +56,10 @@ pub struct HttpConfig {
     /// Socket address to listen on. Defaults to `127.0.0.1:8787`; use
     /// `0.0.0.0:8787` to accept connections from the local network.
     pub bind: String,
+    /// Base URL clients (the desktop app, the mobile app) use to reach the
+    /// server. Defaults to `http://127.0.0.1:<port of bind>`; set `api_url`
+    /// when clients reach the server at another address (a LAN IP, a proxy).
+    pub url: String,
     /// Email or Google subject id of the account the token acts as.
     pub user: String,
     /// Static bearer token clients send as `Authorization: Bearer <token>`.
@@ -71,6 +79,12 @@ impl HttpConfig {
         let bind = lookup(&env, "api_bind")
             .or_else(|| lookup(&text, "api_bind"))
             .unwrap_or_else(|| "127.0.0.1:8787".to_owned());
+        let url = lookup(&env, "api_url")
+            .or_else(|| lookup(&text, "api_url"))
+            .unwrap_or_else(|| {
+                let port = bind.rsplit(':').next().unwrap_or("8787");
+                format!("http://127.0.0.1:{port}")
+            });
         let user = lookup(&env, "api_user")
             .or_else(|| lookup(&text, "api_user"))
             .ok_or_else(|| {
@@ -90,7 +104,12 @@ impl HttpConfig {
                      keychain (service devspace, account api_token)",
                 )
             })?;
-        Ok(Self { bind, user, token })
+        Ok(Self {
+            bind,
+            url,
+            user,
+            token,
+        })
     }
 }
 
@@ -354,12 +373,94 @@ pub fn object_key(project_name: &str, folder: &str, name: &str) -> String {
     )
 }
 
+/// A throwaway database for tests that need more than one connection (for
+/// example an in-process `devspace-server`). Drops the database when dropped.
+#[doc(hidden)]
+pub struct ScratchDatabase {
+    admin: MysqlConfig,
+    database: String,
+}
+
+impl ScratchDatabase {
+    /// Connection settings pointing at the throwaway database.
+    pub fn config(&self) -> MysqlConfig {
+        let mut config = self.admin.clone();
+        config.database = self.database.clone();
+        config
+    }
+}
+
+impl Drop for ScratchDatabase {
+    fn drop(&mut self) {
+        let Ok(conn) = Connection::open(&self.admin, "test") else {
+            return;
+        };
+        let _ = conn.execute(&format!("DROP DATABASE IF EXISTS {}", self.database), []);
+    }
+}
+
+/// Creates a migrated throwaway database, registers the `test-machine`
+/// machine, and returns a [`Storage`] with an in-memory object store plus the
+/// id of the test account. For tests that drive the HTTP API (which opens a
+/// connection per request). `DEVSPACE_TEST_MYSQL` must be set.
+#[doc(hidden)]
+pub fn scratch_storage() -> (Storage, i64, ScratchDatabase) {
+    use std::sync::Arc;
+
+    let spec = std::env::var("DEVSPACE_TEST_MYSQL")
+        .expect("DEVSPACE_TEST_MYSQL is not set; run tests with scripts/test.sh");
+    let mut parts = spec.splitn(4, ':');
+    let mut next = || {
+        parts
+            .next()
+            .expect("DEVSPACE_TEST_MYSQL is host:port:user:password")
+    };
+    let mut admin = MysqlConfig {
+        host: next().to_owned(),
+        port: next().parse().expect("port"),
+        user: next().to_owned(),
+        password: Zeroizing::new(next().to_owned()),
+        database: "information_schema".to_owned(),
+        require_tls: false,
+    };
+    let database = format!(
+        "devspace_test_{}_{}",
+        std::process::id(),
+        SCRATCH_COUNTER.fetch_add(1, Ordering::SeqCst)
+    );
+    let admin_conn = Connection::open(&admin, "test").expect("test server");
+    for sql in [
+        format!("DROP DATABASE IF EXISTS {database}"),
+        format!("CREATE DATABASE {database}"),
+    ] {
+        admin_conn.execute(&sql, []).expect("create test database");
+    }
+    let guard = ScratchDatabase {
+        admin: admin.clone(),
+        database: database.clone(),
+    };
+    admin.database = database;
+    let conn = Connection::open(&admin, "test-machine").expect("test database");
+    crate::run_migrations(&conn).expect("migrate");
+    crate::register_machine(&conn, "test-machine").expect("register");
+    let user =
+        crate::users::UserRepo::find_or_create(&conn, "test-user", "test@example.com", "Test", 0)
+            .expect("test user");
+    drop(conn);
+    let storage = Storage {
+        mysql: admin,
+        objects: Arc::new(crate::MemoryObjectStore::default()),
+        machine_id: "test-machine".to_owned(),
+        google: None,
+    };
+    (storage, user.id, guard)
+}
+
 /// A migrated database of its own for one test, dropped with the connection.
 /// `DEVSPACE_TEST_MYSQL` is `host:port:user:password`; the user needs rights on
 /// `devspace_test_%`. Run `scripts/test.sh`.
 #[doc(hidden)]
 pub fn scratch_connection() -> Connection {
-    static COUNTER: AtomicI64 = AtomicI64::new(0);
     let spec = std::env::var("DEVSPACE_TEST_MYSQL")
         .expect("DEVSPACE_TEST_MYSQL is not set; run tests with scripts/test.sh");
     let mut parts = spec.splitn(4, ':');
@@ -379,7 +480,7 @@ pub fn scratch_connection() -> Connection {
     let database = format!(
         "devspace_test_{}_{}",
         std::process::id(),
-        COUNTER.fetch_add(1, Ordering::SeqCst)
+        SCRATCH_COUNTER.fetch_add(1, Ordering::SeqCst)
     );
     let admin = Connection::open(&config, "test").expect("test server");
     for sql in [
@@ -421,12 +522,17 @@ mod tests {
         std::fs::write(dir.join(".env"), "API_BIND=0.0.0.0:9999\n").unwrap();
         let cfg = HttpConfig::load(&dir).unwrap();
         assert_eq!(cfg.bind, "0.0.0.0:9999");
+        assert_eq!(cfg.url, "http://127.0.0.1:9999", "derived from bind");
         assert_eq!(cfg.user, "me@example.com");
         assert_eq!(cfg.token.as_str(), "test-token");
 
-        std::fs::write(dir.join(".env"), "").unwrap();
+        std::fs::write(dir.join(".env"), "API_URL=https://devspace.example.com\n").unwrap();
         let cfg = HttpConfig::load(&dir).unwrap();
         assert_eq!(cfg.bind, "127.0.0.1:8787", "default bind");
+        assert_eq!(
+            cfg.url, "https://devspace.example.com",
+            "api_url wins over bind"
+        );
 
         std::fs::write(dir.join("storage.txt"), "mysql_host=127.0.0.1\n").unwrap();
         let err = HttpConfig::load(&dir)

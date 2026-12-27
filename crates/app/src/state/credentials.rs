@@ -1,9 +1,11 @@
 //! Credentials-vault helpers of `AppState`, in their own file (a child module
-//! of `state`, so it can use the private connection and vault).
+//! of `state`, so it can use the private fields).
 //!
-//! Only metadata lives in `AppState::credentials`. A secret is decrypted
-//! just in time by [`AppState::reveal_credential`] and comes back in a
-//! wrapper that wipes it when dropped. Nothing here logs a value.
+//! Only metadata lives in `AppState::credentials`. Secret operations send the
+//! vault PIN in `X-Vault-Pin` for that one HTTP call; the server derives the
+//! key per request, so this process never holds the encryption key. A secret
+//! is decrypted just in time by [`AppState::reveal_credential`] and comes back
+//! in a wrapper that wipes it when dropped. Nothing here logs a value.
 
 use super::{now, AppState};
 use devspace_core::{
@@ -11,37 +13,32 @@ use devspace_core::{
     normalize_env_block_name, CredentialId, CredentialKind, CredentialMeta, DEFAULT_ENV_BLOCK_NAME,
 };
 use devspace_storage::new_id;
-use devspace_storage::{CredentialRepo, Secret, Vault, VaultRecord, VaultRepo};
+
+/// A secret value; wiped when dropped.
+pub type Secret<T> = devspace_api::Secret<T>;
 
 impl AppState {
-    /// The unlocked vault, or a message asking for the PIN.
-    fn unlocked(&self) -> Result<&Vault, String> {
-        self.vault
+    /// The PIN entered for this run, or a message asking for it.
+    fn unlocked_pin(&self) -> Result<&Secret<String>, String> {
+        self.vault_pin
             .as_ref()
             .ok_or_else(|| "Unlock the vault with your PIN first".to_string())
     }
 
     pub fn vault_unlocked(&self) -> bool {
-        self.vault.is_some()
+        self.vault_pin.is_some()
     }
 
-    /// The stored vault settings; `None` means no PIN was set yet.
-    pub fn vault_record(&self) -> Result<Option<VaultRecord>, String> {
-        VaultRepo::load(&self.conn).map_err(|e| e.to_string())
+    /// Whether a vault PIN has been set on the server yet (`false` means the
+    /// next unlock chooses one).
+    pub fn vault_has_pin(&self) -> Result<bool, String> {
+        self.api.vault_has_pin().map_err(|e| e.message)
     }
 
-    /// Keeps the key for the rest of this run. `new_record` is given when the
-    /// PIN was just chosen, and is saved first.
-    pub fn open_vault(
-        &mut self,
-        vault: Vault,
-        new_record: Option<&VaultRecord>,
-    ) -> Result<(), String> {
-        if let Some(record) = new_record {
-            VaultRepo::create(&self.conn, record).map_err(|e| e.to_string())?;
-        }
-        self.vault = Some(vault);
-        Ok(())
+    /// Keeps the PIN for the rest of this run. The caller has already
+    /// verified or created the vault on the server with it.
+    pub fn open_vault(&mut self, pin: Secret<String>) {
+        self.vault_pin = Some(pin);
     }
 
     /// Reloads the selected project's credential metadata. Secrets are not read.
@@ -50,8 +47,7 @@ impl AppState {
             self.credentials.clear();
             return;
         };
-        self.credentials =
-            CredentialRepo::list_for_project(&self.conn, project).unwrap_or_default();
+        self.credentials = self.api.list_credentials(project).unwrap_or_default();
     }
 
     /// Stores a new encrypted credential on the selected project.
@@ -70,8 +66,10 @@ impl AppState {
         let meta = CredentialMeta::new(id, project, label, kind, now())
             .and_then(|m| m.with_contact(username, host))
             .map_err(|e| e.to_string())?;
-        let vault = self.unlocked()?;
-        CredentialRepo::insert(&self.conn, vault, &meta, value).map_err(|e| e.to_string())?;
+        let pin = self.unlocked_pin()?.clone();
+        self.api
+            .add_credential(&meta, value, pin.as_str())
+            .map_err(|e| e.message)?;
         self.credentials.push(meta);
         Ok(id)
     }
@@ -82,9 +80,10 @@ impl AppState {
         if !self.credentials.iter().any(|c| c.id == id) {
             return Err("That credential is not in this project".into());
         }
-        let vault = self.unlocked()?;
-        CredentialRepo::reveal(&self.conn, vault, id)
-            .map_err(|e| e.to_string())?
+        let pin = self.unlocked_pin()?.clone();
+        self.api
+            .reveal_credential(id, pin.as_str())
+            .map_err(|e| e.message)?
             .ok_or_else(|| "That credential no longer exists".to_string())
     }
 
@@ -97,11 +96,11 @@ impl AppState {
         if !self.credentials.iter().any(|c| c.id == id) {
             return Err("That credential is not in this project".into());
         }
-        let vault = self.unlocked()?;
-        match CredentialRepo::replace_value(&self.conn, vault, id, value) {
+        let pin = self.unlocked_pin()?.clone();
+        match self.api.replace_credential_value(id, value, pin.as_str()) {
             Ok(true) => Ok(()),
             Ok(false) => Err("That credential no longer exists".into()),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.message),
         }
     }
 
@@ -131,7 +130,10 @@ impl AppState {
         if let Some(value) = new_value {
             self.replace_credential_value(id, value)?;
         }
-        match CredentialRepo::update_meta(&self.conn, id, &label, kind, &username, &host) {
+        match self
+            .api
+            .update_credential_meta(id, &label, kind, &username, &host)
+        {
             Ok(true) => {
                 if let Some(c) = self.credentials.iter_mut().find(|c| c.id == id) {
                     c.label = label;
@@ -142,7 +144,7 @@ impl AppState {
                 Ok(())
             }
             Ok(false) => Err("That credential no longer exists".into()),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.message),
         }
     }
 
@@ -151,7 +153,7 @@ impl AppState {
         if !self.credentials.iter().any(|c| c.id == id) {
             return;
         }
-        if CredentialRepo::delete(&self.conn, id).is_ok() {
+        if self.api.delete_credential(id).is_ok() {
             self.credentials.retain(|c| c.id != id);
         }
     }
@@ -230,7 +232,7 @@ impl AppState {
             // Replace the value first; the label was validated above.
             self.replace_credential_value(id, &normalized)?;
             if label != current_label {
-                match CredentialRepo::update_env_block_label(&self.conn, id, &label) {
+                match self.api.rename_env_block(id, &label) {
                     Ok(true) => {
                         if let Some(c) = self.credentials.iter_mut().find(|c| c.id == id) {
                             c.label = label;
@@ -240,7 +242,7 @@ impl AppState {
                         }
                     }
                     Ok(false) => return Err("That .env block no longer exists".into()),
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => return Err(e.message),
                 }
             }
             Ok(())
@@ -255,9 +257,10 @@ impl AppState {
             let id = CredentialId(new_id());
             let meta = CredentialMeta::new_env_block(id, project, name.as_deref(), now())
                 .map_err(|e| e.to_string())?;
-            let vault = self.unlocked()?;
-            CredentialRepo::insert(&self.conn, vault, &meta, &normalized)
-                .map_err(|e| e.to_string())?;
+            let pin = self.unlocked_pin()?.clone();
+            self.api
+                .add_credential(&meta, &normalized, pin.as_str())
+                .map_err(|e| e.message)?;
             self.credentials.push(meta);
             Ok(())
         }
@@ -268,7 +271,7 @@ impl AppState {
         if self.env_block_id(id).is_none() {
             return Ok(());
         }
-        CredentialRepo::delete(&self.conn, id).map_err(|e| e.to_string())?;
+        self.api.delete_credential(id).map_err(|e| e.message)?;
         self.credentials.retain(|c| c.id != id);
         Ok(())
     }
@@ -277,39 +280,43 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devspace_storage::{scratch_connection, WorkspacePaths};
+    use crate::test_support::TestServer;
 
-    /// A state already unlocked with a throwaway key.
-    fn state() -> AppState {
-        let conn = scratch_connection();
-        let root = std::env::temp_dir().join("devspace-credentials-test-unused");
-        let mut state = AppState::new(
-            conn,
-            WorkspacePaths::new(root),
-            std::sync::Arc::new(devspace_storage::MemoryObjectStore::default()),
-        );
-        state.vault = Some(Vault::from_key(&[1; 32]));
+    /// A state with the vault created and unlocked on the test server.
+    fn unlocked(server: &TestServer) -> AppState {
+        let mut state = server.state();
+        state.api.vault_create("123456").unwrap();
+        state.open_vault(Secret::new("123456".to_owned()));
         state.create_project("P");
         state
     }
 
     #[test]
     fn a_locked_vault_refuses_and_a_new_pin_is_saved_once() {
-        let mut state = state();
-        state.vault = None;
+        let server = TestServer::new();
+        let mut state = server.state();
+        state.create_project("P");
         assert!(state
             .add_credential("a", CredentialKind::Token, "", "", "x")
             .is_err());
-        assert!(state.vault_record().unwrap().is_none());
-        let (record, vault) = VaultRecord::create("123456").unwrap();
-        state.open_vault(vault, Some(&record)).unwrap();
+        assert!(!state.vault_has_pin().unwrap());
+        state.api.vault_create("123456").unwrap();
+        assert!(state.vault_has_pin().unwrap());
+        assert!(
+            state.api.vault_unlock("000000").is_err(),
+            "wrong PIN refused"
+        );
+        state.open_vault(Secret::new("123456".to_owned()));
         assert!(state.vault_unlocked());
-        assert_eq!(state.vault_record().unwrap(), Some(record));
+        assert!(state
+            .add_credential("a", CredentialKind::Token, "", "", "x")
+            .is_ok());
     }
 
     #[test]
     fn add_reveal_and_delete_round_trip() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = unlocked(&server);
         let id = state
             .add_credential("  prod db  ", CredentialKind::Password, "", "", "hunter2")
             .unwrap();
@@ -332,7 +339,8 @@ mod tests {
 
     #[test]
     fn edit_changes_label_kind_and_optionally_value() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = unlocked(&server);
         let id = state
             .add_credential("old", CredentialKind::Password, "", "", "pw")
             .unwrap();
@@ -372,7 +380,8 @@ mod tests {
 
     #[test]
     fn bad_input_is_refused_without_storing_anything() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = unlocked(&server);
         assert!(state
             .add_credential("", CredentialKind::Token, "", "", "x")
             .is_err());
@@ -389,7 +398,8 @@ mod tests {
 
     #[test]
     fn credentials_are_per_project() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = unlocked(&server);
         let a = state.selected_project.unwrap();
         let id = state
             .add_credential("a-key", CredentialKind::ApiKey, "", "", "aaa")
@@ -405,7 +415,8 @@ mod tests {
 
     #[test]
     fn env_block_round_trip_validation_and_clear() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = unlocked(&server);
         assert!(state.env_blocks().is_empty());
 
         state
@@ -463,7 +474,8 @@ mod tests {
 
     #[test]
     fn named_env_blocks_round_trip_rename_and_delete() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = unlocked(&server);
         state
             .save_env_block(None, "frontend", "NEXT_PUBLIC_API=http://x")
             .unwrap();
@@ -530,7 +542,8 @@ mod tests {
 
     #[test]
     fn env_block_is_per_project() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = unlocked(&server);
         let a = state.selected_project.unwrap();
         state.save_env_block(None, "frontend", "A=1").unwrap();
         let first = state.env_blocks()[0].id;
@@ -551,7 +564,8 @@ mod tests {
 
     #[test]
     fn a_normal_credential_cannot_use_an_env_block_label() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = unlocked(&server);
         assert!(state
             .add_credential(".env", CredentialKind::Other, "", "", "x")
             .is_err());
@@ -569,7 +583,8 @@ mod tests {
 
     #[test]
     fn ids_never_repeat_after_a_delete() {
-        let mut state = state();
+        let server = TestServer::new();
+        let mut state = unlocked(&server);
         let first = state
             .add_credential("one", CredentialKind::Other, "", "", "1")
             .unwrap();

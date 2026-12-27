@@ -48,10 +48,15 @@ note.
 cargo run -p devspace-server
 ```
 
-Server settings live beside the desktop settings in the data directory:
+The desktop app connects to the same server (`crates/api`), so both show the
+same workspace. Server settings live beside the desktop settings in the data
+directory:
 
 - `api_bind` — listen address, default `127.0.0.1:8787`. Use `0.0.0.0:8787`
   to reach it from your phone on the same network.
+- `api_url` — address the apps use to reach the server; defaults to
+  `http://127.0.0.1:<port of api_bind>`. Set it when the phone reaches the
+  server at a LAN IP or through a proxy.
 - `api_user` — email or Google subject id of the account the token acts as.
 - `api_token` — the static bearer token clients send. Set it in `.env` (or
   `storage.txt`), or store it in the OS keychain (service `devspace`, account

@@ -1,9 +1,8 @@
-//! Timesheet helpers of `AppState`, in their own file (a child module of
-//! `state`, so it can use the private connection) to keep `state.rs` small.
+//! Timesheet helpers of `AppState`, in their own file to keep `state.rs`
+//! small. Every call goes through the HTTP API.
 
 use super::AppState;
 use devspace_core::{ProjectId, Repo, TimesheetRow, TimesheetSettings};
-use devspace_storage::{RepoRepo, TimesheetRepo};
 
 /// An active project and the repos its timesheet reads commits from.
 #[derive(Debug, Clone)]
@@ -24,11 +23,13 @@ pub struct TimesheetMonth {
 
 impl AppState {
     pub fn timesheet_settings(&self) -> TimesheetSettings {
-        TimesheetRepo::settings(&self.conn).unwrap_or_default()
+        self.api.timesheet_settings().unwrap_or_default()
     }
 
     pub fn save_timesheet_settings(&self, settings: &TimesheetSettings) -> Result<(), String> {
-        TimesheetRepo::save_settings(&self.conn, settings).map_err(|e| e.to_string())
+        self.api
+            .save_timesheet_settings(settings)
+            .map_err(|e| e.message)
     }
 
     /// Active (unarchived) projects in sidebar order, each with its repos.
@@ -40,7 +41,7 @@ impl AppState {
             .map(|p| TimesheetProject {
                 id: p.id,
                 name: p.name.clone(),
-                repos: RepoRepo::list_for_project(&self.conn, p.id).unwrap_or_default(),
+                repos: self.api.list_repos(p.id).unwrap_or_default(),
             })
             .filter(|p| !p.repos.is_empty())
             .collect()
@@ -48,16 +49,26 @@ impl AppState {
 
     /// The saved lines of every active project for `month`.
     pub fn load_timesheet_month(&self, month: &str) -> Result<TimesheetMonth, String> {
-        let remarks = TimesheetRepo::remarks(&self.conn, month).map_err(|e| e.to_string())?;
-        let mut tables = Vec::with_capacity(self.projects.len());
-        for project in &self.projects {
-            let rows =
-                TimesheetRepo::rows(&self.conn, project.id, month).map_err(|e| e.to_string())?;
-            tables.push((project.id, rows));
-        }
+        let loaded = self
+            .api
+            .load_timesheet_month(month)
+            .map_err(|e| e.message)?;
+        let mut by_project: std::collections::HashMap<ProjectId, Vec<TimesheetRow>> =
+            loaded.tables.into_iter().collect();
+        // Sidebar order; a project the server did not return has no lines yet.
+        let tables = self
+            .projects
+            .iter()
+            .map(|project| {
+                (
+                    project.id,
+                    by_project.remove(&project.id).unwrap_or_default(),
+                )
+            })
+            .collect();
         Ok(TimesheetMonth {
-            saved: remarks.is_some(),
-            remarks: remarks.unwrap_or_default(),
+            saved: loaded.saved,
+            remarks: loaded.remarks,
             tables,
         })
     }
@@ -68,6 +79,8 @@ impl AppState {
         remarks: &str,
         tables: &[(ProjectId, Vec<TimesheetRow>)],
     ) -> Result<(), String> {
-        TimesheetRepo::save_month(&self.conn, month, remarks, tables).map_err(|e| e.to_string())
+        self.api
+            .save_timesheet_month(month, remarks, tables)
+            .map_err(|e| e.message)
     }
 }

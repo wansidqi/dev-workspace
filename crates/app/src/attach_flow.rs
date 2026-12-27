@@ -35,18 +35,18 @@ pub async fn attach_paths(
                 (job, result)
             })
             .await;
-        if let Err(e) = result {
-            failure = Some(format!("Couldn't upload “{}”: {e}", job.name()));
-            continue;
-        }
-        match state.update(cx, |state, cx| {
-            let r = state.finish_attachment(job);
+        let attachment = match result {
+            Ok(attachment) => attachment,
+            Err(e) => {
+                failure = Some(format!("Couldn't upload “{}”: {e}", job.name()));
+                continue;
+            }
+        };
+        state.update(cx, |state, cx| {
+            state.finish_attachment(attachment);
             cx.notify();
-            r
-        }) {
-            Ok(()) => added += 1,
-            Err(message) => failure = Some(message),
-        }
+        });
+        added += 1;
     }
     (added, failure)
 }

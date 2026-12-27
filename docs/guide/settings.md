@@ -4,9 +4,9 @@ Open **Settings** from the sidebar, with `Ctrl+,`, or from the palette. Changes 
 
 ## Account
 
-The **Account** section shows the Google account you are signed in with and a **Sign out** button. Signing out stops the terminals and run commands of that account, locks the credentials vault, clears what was loaded in memory and returns to the sign-in screen. Signing in with another Google account shows only that account's projects, tasks, notes, files, credentials and timesheet. See [Getting started](topic:getting-started).
+The **Account** section shows the account your server token belongs to and a **Sign out** button. Signing out stops the terminals and run commands of that account, locks the credentials vault, clears what was loaded in memory and returns to the **Connect to DevSpace** screen. **Connect** there reopens the same account; to open another account, change `api_user` and `api_token` in your data folder and restart the server and the app. See [Getting started](topic:getting-started).
 
-Google sign-in uses an OAuth **Desktop app** client. Enter its client id and secret on the sign-in screen (they are saved to your system keychain), or set `google_client_id` and `google_client_secret` in `.env` or `storage.txt`. Values in `.env` take priority over `storage.txt` and the keychain. The app opens a loopback address (`http://127.0.0.1:<port>`) for Google's redirect; no separate redirect URI needs to be registered for a Desktop app client.
+The app connects to the DevSpace server with `api_url` (or `api_bind`, default `127.0.0.1:8787`) and `api_token` in `storage.txt` or `.env`; the token may also live in your system keychain as `api_token`. `api_user` names the account (email or Google subject id) the token acts as. The token is sent in an `Authorization` header, never in a URL. Vault operations send your PIN in a header for that one request; the server derives the key and keeps nothing.
 
 ## Appearance
 
@@ -31,26 +31,26 @@ Your data is kept on servers you run:
 - **MySQL 8** holds projects, tasks, links, credentials (encrypted) and the timesheet.
 - **Object storage** holds note bodies and attached files. MySQL keeps only each object's key and size, never the file bytes. Inside the bucket, objects are grouped by project name, for example `abenson/notes/...` and `abenson/attachments/...`.
 
-Both must be running when you start the app, or it will not open.
+The DevSpace server connects to both, and the apps connect to the server, so all three must be running (or reachable) when you start the apps.
 
 Settings → Data shows the local data folder, with a **Show in folder** button. Inside it:
 
-- `storage.txt`: the server addresses and user names, as `key=value` lines. Edit it and restart the app to use other servers. A MySQL server that is not on this computer must use TLS with a certificate this computer trusts. If the connection is already encrypted by a VPN such as Tailscale, you can add `mysql_tls=off`. Never do that over the open internet or a shared network. Passwords are not in this file: unless `.env` gives them, they are read from your system keychain (service `devspace`, accounts `mysql`, `s3` and `s3_api_key`). Google OAuth values may also be set here as `google_client_id` and `google_client_secret`. There is no screen for these server settings yet.
-- `.env`: optional. Values here override `storage.txt` and the keychain, using names such as `MYSQL_HOST`, `MYSQL_USER`, `MYSQL_PASSWORD`, `S3_ENDPOINT`, `S3_BUCKET`, `S3_KEY_PREFIX` and `S3_API_KEY`. Blank lines are ignored. A password written here is stored as plain text, so the keychain is safer. When `s3_api_key` (or `S3_API_KEY`) is set, the app uses the HTTP object storage API with bucket `s3_bucket`; `s3_key_prefix` (for example `devspace` with bucket `documents`) is prepended to every object key so existing keys live under `documents/devspace/...`. Otherwise it uses the S3-compatible server configured by `s3_access_key` and the `s3` keychain secret. Normally the API is on `s3_endpoint` (the gateway admin API, e.g. `http://127.0.0.1:3001`); when the read host and API are different, add `s3_api_endpoint` for uploads and deletes. Reads go to `s3_endpoint` at `/<bucket>/<key>` when it differs from `s3_api_endpoint`, falling back to the authenticated API when public reads are disabled (all buckets are private by default in the gateway).
+- `storage.txt`: the server addresses and user names, as `key=value` lines. Edit it and restart the server (and the app) to use other servers. For the DevSpace server it also holds `api_bind` (listen address, default `127.0.0.1:8787`), `api_url` (address the apps use to reach it, default `http://127.0.0.1:<port of api_bind>`) and `api_user` (the account the token acts as). A MySQL server that is not on this computer must use TLS with a certificate this computer trusts. If the connection is already encrypted by a VPN such as Tailscale, you can add `mysql_tls=off`. Never do that over the open internet or a shared network. Passwords and tokens are not in this file: unless `.env` gives them, they are read from your system keychain (service `devspace`, accounts `mysql`, `s3`, `s3_api_key` and `api_token`). There is no screen for these server settings yet.
+- `.env`: optional. Values here override `storage.txt` and the keychain, using names such as `MYSQL_HOST`, `MYSQL_USER`, `MYSQL_PASSWORD`, `S3_ENDPOINT`, `S3_BUCKET`, `S3_KEY_PREFIX`, `S3_API_KEY` and `API_TOKEN` (or `api_token`). Blank lines are ignored. A password or token written here is stored as plain text, so the keychain is safer. When `s3_api_key` (or `S3_API_KEY`) is set, the server uses the HTTP object storage API with bucket `s3_bucket`; `s3_key_prefix` (for example `devspace` with bucket `documents`) is prepended to every object key so existing keys live under `documents/devspace/...`. Otherwise it uses the S3-compatible server configured by `s3_access_key` and the `s3` keychain secret. Normally the API is on `s3_endpoint` (the gateway admin API, e.g. `http://127.0.0.1:3001`); when the read host and API are different, add `s3_api_endpoint` for uploads and deletes. Reads go to `s3_endpoint` at `/<bucket>/<key>` when it differs from `s3_api_endpoint`, falling back to the authenticated API when public reads are disabled (all buckets are private by default in the gateway).
 - `machine-id`: identifies this computer.
-- `settings.txt`: the settings on this page, including the Google account remembered on this computer (`google_sub`). Clearing that value or clicking **Sign out** asks you to sign in again.
+- `settings.txt`: the settings on this page. Clearing the saved project or task restores the default selection.
 - `cache/`: copies of attachments you opened.
 
 ## Several computers
 
-Accounts are shared through the database: sign in with the same Google account on another computer and you see the same projects, tasks and notes. Each account's data is separate from other Google accounts using the same servers. A change made elsewhere shows when you next select the project. If two computers edit the same note, the last save wins.
+Accounts are shared through the server and its database: connect another computer or the phone to the same DevSpace server with its token and you see the same projects, tasks and notes. Each account's data is separate from other accounts using the same servers. A change made elsewhere shows when you next select the project. If two computers edit the same note, the last save wins.
 
-- Repository paths and project folders belong to each computer. A repository linked elsewhere shows as unreadable; there is no way yet to set its path without linking it again, which removes its commit mappings.
+- Repository paths and project folders belong to the server's data folder. A repository linked elsewhere shows as unreadable; there is no way yet to set its path without linking it again, which removes its commit mappings.
 - Saved credentials open on every computer with your PIN. See [Credentials vault](topic:credentials).
 
 ## Phone companion
 
-The companion phone app lives in the `mobile` folder of this project. It shows your projects, tasks, notes and timesheet on iOS and Android, with the vault in metadata-only form. It runs on sample data until pointed at the DevSpace HTTP server (run `cargo run -p devspace-server` from this project), which shares the same MySQL database and object storage as the desktop app. See [Mobile companion](topic:mobile).
+The companion phone app lives in the `mobile` folder of this project. It shows your projects, tasks, notes and timesheet on iOS and Android, with the vault in metadata-only form. It runs on sample data until pointed at the DevSpace server (run `cargo run -p devspace-server` from this project), the same server the desktop app uses. See [Mobile companion](topic:mobile).
 
 ## Backup, export and import
 

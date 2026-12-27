@@ -8,8 +8,9 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use devspace_api::Client;
 use devspace_core::Attachment;
-use devspace_storage::{ObjectStore, WorkspacePaths};
+use devspace_storage::WorkspacePaths;
 use gpui::{
     div, img, prelude::*, px, relative, AnyElement, App, Bounds, ClipboardItem, Context,
     CursorStyle, Entity, FocusHandle, Focusable, HighlightStyle, Image, ImageFormat, KeyDownEvent,
@@ -360,12 +361,12 @@ impl AttachmentPreview {
         cx.notify();
 
         let paths = self.state.read(cx).workspace_paths().clone();
-        let objects = self.state.read(cx).object_store();
+        let api = self.state.read(cx).api_client();
         let attachment = attachment.clone();
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
-                .spawn(async move { load_preview(&paths, objects.as_ref(), &attachment) })
+                .spawn(async move { load_preview(&paths, &api, &attachment) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
@@ -1405,16 +1406,12 @@ fn read_text(path: &Path) -> Result<(String, bool), String> {
     Ok((text, truncated))
 }
 
-fn load_preview(
-    paths: &WorkspacePaths,
-    objects: &dyn ObjectStore,
-    attachment: &Attachment,
-) -> LoadedPreview {
-    let Some(path) = cached_attachment_path(paths, objects, attachment) else {
+fn load_preview(paths: &WorkspacePaths, api: &Client, attachment: &Attachment) -> LoadedPreview {
+    let Some(path) = cached_attachment_path(paths, api, attachment) else {
         return LoadedPreview {
             path: None,
             content: PreviewContent::Error(
-                "Couldn't download this attachment. Check the object storage server and try again."
+                "Couldn't download this attachment. Check the DevSpace server and try again."
                     .into(),
             ),
             note: None,
@@ -1827,15 +1824,11 @@ mod tests {
 
     #[test]
     fn loads_text_markdown_image_and_binary_attachments() {
-        use devspace_core::{AttachmentId, ProjectId};
-        use devspace_storage::MemoryObjectStore;
-
-        let root =
-            std::env::temp_dir().join(format!("devspace-preview-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let paths = WorkspacePaths::new(root.clone());
-        let store = MemoryObjectStore::default();
+        let server = crate::test_support::TestServer::new();
+        let mut state = server.state();
+        state.create_project("P");
+        state.create_task("T");
+        let task = state.tasks[0].id;
         let mut png = Cursor::new(Vec::new());
         image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
             .write_to(&mut png, image::ImageFormat::Png)
@@ -1848,13 +1841,19 @@ mod tests {
             ("archive.bin", &[0, 1, 2, 0, 3, 4]),
         ];
         for (name, bytes) in cases {
-            let key = format!("abenson/attachments/{name}");
-            store
-                .put(&key, &mut &bytes[..], bytes.len() as u64)
+            let source = server.root.join(name);
+            std::fs::write(&source, bytes).unwrap();
+            let mut job = state.prepare_attachment(Some(task), &source).unwrap();
+            let uploaded = job.run().unwrap();
+            state.finish_attachment(uploaded);
+            let attachment = state
+                .attachments
+                .iter()
+                .rev()
+                .find(|a| a.name == name)
+                .cloned()
                 .unwrap();
-            let attachment =
-                Attachment::new(AttachmentId(1), ProjectId(1), name, &key, false, 0).unwrap();
-            let loaded = load_preview(&paths, &store, &attachment);
+            let loaded = load_preview(state.workspace_paths(), &state.api_client(), &attachment);
             match name {
                 "notes.md" => assert!(matches!(loaded.content, PreviewContent::Markdown { .. })),
                 "config.json" => assert!(matches!(loaded.content, PreviewContent::Text(_))),
@@ -1862,7 +1861,6 @@ mod tests {
                 _ => assert!(matches!(loaded.content, PreviewContent::Unsupported(_))),
             }
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn sample_pdf_doc() -> Arc<PdfDoc> {

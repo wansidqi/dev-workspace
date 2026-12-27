@@ -47,6 +47,8 @@ mod task_detail;
 mod task_tree;
 mod terminal_panel;
 mod terminal_view;
+#[cfg(test)]
+mod test_support;
 mod text_input;
 mod text_nav;
 mod theme;
@@ -61,8 +63,9 @@ use attachment_preview::AttachmentPreview;
 use changes_view::ChangesView;
 use commit_browser::CommitBrowser;
 use credentials_panel::CredentialsPanel;
+use devspace_api::Client;
 use devspace_core::{NoteId, ProjectId, Task, TaskId, TaskStatus};
-use devspace_storage::{Storage, WorkspacePaths};
+use devspace_storage::WorkspacePaths;
 use docs_panel::DocsPanel;
 use gpui::{
     actions, div, prelude::*, px, size, App, Bounds, Context, Entity, KeyBinding,
@@ -1195,26 +1198,23 @@ impl Render for Root {
     }
 }
 
-fn init_data() -> Result<(WorkspacePaths, Storage, devspace_storage::Connection)> {
+fn init_data() -> Result<(WorkspacePaths, Client)> {
     let paths = qa::data_dir()
         .map(WorkspacePaths::new)
         .or_else(WorkspacePaths::from_os_data_dir)
         .ok_or_else(|| anyhow::anyhow!("could not resolve OS data directory"))?;
     paths.ensure_dirs(None)?;
-
-    let storage = Storage::load(paths.root())
-        .context("could not set up storage (is object storage running?)")?;
-    let conn = storage
-        .connect()
-        .context("could not connect to MySQL (is it running?)")?;
-    devspace_storage::run_migrations(&conn)?;
-    devspace_storage::register_machine(&conn, "devspace")?;
-    Ok((paths, storage, conn))
+    let config = devspace_storage::HttpConfig::load(paths.root()).context(
+        "could not read the DevSpace server settings (api_url/api_bind, api_user, api_token \
+         in storage.txt or .env)",
+    )?;
+    let client = Client::new(&config.url, config.token.as_str());
+    Ok((paths, client))
 }
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let (paths, storage, conn) = init_data()?;
+    let (paths, client) = init_data()?;
 
     gpui_platform::application().run(move |cx: &mut App| {
         theme::install_fonts(cx);
@@ -1244,21 +1244,14 @@ fn main() -> Result<()> {
 
         let (width, height) = qa::window_size().unwrap_or((1000.0, 640.0));
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
-        let google_credentials = storage.google.clone();
-        let state = cx.new(|_| {
-            let mut state = AppState::new(conn, paths.clone(), storage.objects.clone());
-            state.storage = Some(storage);
-            state
-        });
+        let state = cx.new(|_| AppState::new(client, paths.clone()));
 
         let settings = cx.new(|_| SettingsStore::load(settings::settings_path(paths.root())));
         let saved = settings.read(cx).get().clone();
-        // The account remembered on this computer signs back in without
-        // asking Google again; stale ids fall back to the sign-in screen.
+        // The API token identifies the account on devspace-server; connect
+        // at startup and show the connect screen if the server is unreachable.
         state.update(cx, |state, _| {
-            if let Some(sub) = saved.google_sub.as_deref() {
-                state.restore_session(sub);
-            }
+            let _ = state.sign_in();
         });
         // Follow the OS (or the saved choice) from the first frame.
         let theme = GlassTheme::resolve(
@@ -1362,13 +1355,7 @@ fn main() -> Result<()> {
                     let root: Entity<Root> = cx.entity();
                     let root_for_sign_in = root.clone();
                     let sign_in = cx.new(|cx| {
-                        let mut view = SignInView::new(
-                            cx,
-                            state.clone(),
-                            settings.clone(),
-                            theme,
-                            google_credentials.clone(),
-                        );
+                        let mut view = SignInView::new(cx, state.clone(), settings.clone(), theme);
                         view.on_signed_in = Some(Box::new(move |window, cx| {
                             root_for_sign_in.update(cx, |root, cx| root.on_signed_in(window, cx));
                         }));

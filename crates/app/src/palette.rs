@@ -12,9 +12,9 @@
 use crate::theme::TypeScale;
 use std::time::Duration;
 
-use devspace_core::{NoteId, ProjectId, Repo};
+use devspace_api::{Client, NoteHit, NoteTextHit, TaskHit};
+use devspace_core::{ProjectId, Repo};
 use devspace_git::RepoCommit;
-use devspace_storage::{NoteHit, NoteRepo, NoteTextHit, Storage, TaskHit, TaskRepo};
 use gpui::{
     div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     ScrollHandle, SharedString, Window,
@@ -56,39 +56,14 @@ struct SearchResults {
 /// Most note-text rows fetched per search; the group shows fewer.
 const NOTE_TEXT_LIMIT: usize = 12;
 
-/// Runs the I/O half of a search. Opens its own connection because the app's
-/// connection belongs to `AppState` on the UI thread; it must be scoped to the
-/// signed-in account so one user's search never sees another's rows.
-fn run_search(
-    storage: Option<Storage>,
-    user: Option<i64>,
-    repos: Vec<Repo>,
-    query: String,
-) -> SearchResults {
+/// Runs the I/O half of a search. The server does the title and body search
+/// (scoped to the token's account) on a background task; git history is local.
+fn run_search(api: Client, repos: Vec<Repo>, query: String) -> SearchResults {
     let blank = query.trim().is_empty();
     let limit = if blank { 5 } else { CANDIDATES };
-    let (tasks, notes, note_text) = match (storage, user) {
-        (Some(storage), Some(user)) => match storage.connect_as(user) {
-            Ok(conn) => {
-                let notes = NoteRepo::search_titles(&conn, &query, limit).unwrap_or_default();
-                let skip: Vec<NoteId> = notes.iter().map(|n| n.note_id).collect();
-                let note_text = NoteRepo::search_contents(
-                    &conn,
-                    storage.objects.as_ref(),
-                    &query,
-                    &skip,
-                    NOTE_TEXT_LIMIT,
-                )
-                .unwrap_or_default();
-                (
-                    TaskRepo::search_titles(&conn, &query, limit).unwrap_or_default(),
-                    notes,
-                    note_text,
-                )
-            }
-            Err(_) => (Vec::new(), Vec::new(), Vec::new()),
-        },
-        _ => (Vec::new(), Vec::new(), Vec::new()),
+    let (tasks, notes, note_text) = match api.search(&query, limit, NOTE_TEXT_LIMIT) {
+        Ok(results) => (results.tasks, results.notes, results.note_text),
+        Err(_) => (Vec::new(), Vec::new(), Vec::new()),
     };
     let commits = if blank || repos.is_empty() {
         Vec::new()
@@ -180,9 +155,9 @@ impl CommandPalette {
         self.epoch += 1;
         let epoch = self.epoch;
         let query = self.typed.clone();
-        let (storage, user, repos) = {
+        let (api, repos) = {
             let state = self.state.read(cx);
-            (state.storage.clone(), state.user_id(), state.repos.clone())
+            (state.api_client(), state.repos.clone())
         };
         let debounce = if query.trim().is_empty() {
             Duration::ZERO
@@ -200,7 +175,7 @@ impl CommandPalette {
             }
             let results = cx
                 .background_executor()
-                .spawn(async move { run_search(storage, user, repos, query) })
+                .spawn(async move { run_search(api, repos, query) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.epoch != epoch {

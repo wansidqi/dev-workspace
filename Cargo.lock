@@ -210,11 +210,12 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "devspace-api",
  "devspace-core",
  "devspace-git",
  "devspace-github",
- "devspace-google",
  "devspace-runner",
+ "devspace-server",
  "devspace-storage",
  "devspace-terminal",
  "dirs 5.0.1",
@@ -224,6 +225,7 @@ dependencies = [
  "pdfium-render",
  "pulldown-cmark",
  "rusqlite",
+ "tiny_http",
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
@@ -1400,6 +1402,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "devspace-api"
+version = "0.1.0"
+dependencies = [
+ "devspace-core",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "ureq",
+ "zeroize",
+]
+
+[[package]]
 name = "devspace-core"
 version = "0.1.0"
 dependencies = [
@@ -1444,6 +1458,7 @@ name = "devspace-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "devspace-api",
  "devspace-core",
  "devspace-storage",
  "dirs 5.0.1",

@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 devspace-core = { path = "../core" }
+devspace-api = { path = "../api" }
 devspace-storage = { path = "../storage" }
 anyhow.workspace = true
 thiserror.workspace = true
