@@ -567,6 +567,19 @@ impl Client {
             .collect()
     }
 
+    /// Note metadata only (no markdown bodies), for clients that fetch a body
+    /// when a note is opened. Much faster than [`Self::list_notes`], which
+    /// reads every body from object storage.
+    pub fn list_notes_meta(&self, project: ProjectId) -> Result<Vec<Note>, Error> {
+        let dtos: Vec<NoteDto> = self.request(
+            "GET",
+            &format!("/projects/{}/notes?bodies=false", project.0),
+            None,
+            &[],
+        )?;
+        dtos.iter().map(Self::note_from).collect()
+    }
+
     pub fn get_note(&self, id: NoteId) -> Result<NoteWithBody, Error> {
         let dto: NoteDto = self.request("GET", &format!("/notes/{}", id.0), None, &[])?;
         Ok(NoteWithBody {

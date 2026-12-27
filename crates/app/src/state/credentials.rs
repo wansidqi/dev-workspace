@@ -41,15 +41,6 @@ impl AppState {
         self.vault_pin = Some(pin);
     }
 
-    /// Reloads the selected project's credential metadata. Secrets are not read.
-    pub(super) fn reload_credentials(&mut self) {
-        let Some(project) = self.selected_project else {
-            self.credentials.clear();
-            return;
-        };
-        self.credentials = self.api.list_credentials(project).unwrap_or_default();
-    }
-
     /// Stores a new encrypted credential on the selected project.
     pub fn add_credential(
         &mut self,

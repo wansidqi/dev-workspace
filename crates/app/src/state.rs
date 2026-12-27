@@ -29,6 +29,50 @@ pub use timesheet::TimesheetProject;
 /// rather than loading full history (CLAUDE.md performance rule).
 const RECENT_COMMITS_LIMIT: usize = 5;
 
+/// Runs write requests on one background thread, in order, so UI actions
+/// (status cycle, rename, tags, …) update memory immediately instead of
+/// waiting for an HTTP round trip.
+type WriteJob = Box<dyn FnOnce(&Client) + Send + 'static>;
+
+struct Writer {
+    tx: std::sync::mpsc::Sender<WriteJob>,
+}
+
+impl Writer {
+    fn new(api: Client) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<WriteJob>();
+        let spawned = std::thread::Builder::new()
+            .name("devspace-api-writer".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job(&api);
+                }
+            });
+        if spawned.is_err() {
+            tracing::warn!("could not start the API writer thread; writes will be dropped");
+        }
+        Self { tx }
+    }
+
+    fn enqueue(&self, job: WriteJob) {
+        // If the writer thread is gone, the write is lost; the next reload
+        // from the server shows the real state.
+        let _ = self.tx.send(job);
+    }
+
+    /// Waits until every queued write has finished, so a following read sees
+    /// the changes.
+    fn flush(&self) {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let barrier: WriteJob = Box::new(move |_| {
+            let _ = done_tx.send(());
+        });
+        if self.tx.send(barrier).is_ok() {
+            let _ = done_rx.recv();
+        }
+    }
+}
+
 /// A prepared attachment: the row to create and the local file to upload.
 /// Splitting preparation from execution lets the (possibly large) upload run
 /// on a background task instead of the UI thread (CLAUDE.md GPUI guidelines).
@@ -56,6 +100,8 @@ impl AttachmentJob {
 
 pub struct AppState {
     api: Client,
+    /// Background writes, in order. See [`Writer`].
+    writer: Writer,
     paths: WorkspacePaths,
     /// Note bodies already fetched, so drawing a page does not call the API
     /// again. Filled by `select_project` and cleared when it changes.
@@ -109,6 +155,15 @@ pub(crate) fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// The value of a concurrent load spawned by `select_project` or
+/// `all_project_repos`; a failed request degrades to `None` like the
+/// sequential loads did.
+fn joined<T>(
+    handle: std::thread::ScopedJoinHandle<'_, Result<T, devspace_api::Error>>,
+) -> Option<T> {
+    handle.join().ok().and_then(|r| r.ok())
+}
+
 /// Where an attachment's local copy is kept, or `None` if its key is not a
 /// plain relative path.
 fn attachment_cache_path(paths: &WorkspacePaths, attachment: &Attachment) -> Option<PathBuf> {
@@ -133,8 +188,10 @@ pub fn cached_attachment_path(
 
 impl AppState {
     pub fn new(api: Client, paths: WorkspacePaths) -> Self {
+        let writer = Writer::new(api.clone());
         Self {
             api,
+            writer,
             paths,
             note_cache: RefCell::new(HashMap::new()),
             projects: Vec::new(),
@@ -160,6 +217,11 @@ impl AppState {
     /// A clone of the API client for background work (search, downloads).
     pub fn api_client(&self) -> Client {
         self.api.clone()
+    }
+
+    /// Queues a write to run off the UI thread, after earlier writes.
+    fn background(&self, job: impl FnOnce(&Client) + Send + 'static) {
+        self.writer.enqueue(Box::new(job));
     }
 
     /// On-disk layout (settings and the download cache).
@@ -238,45 +300,86 @@ impl AppState {
     }
 
     pub fn select_project(&mut self, id: ProjectId) {
+        // Let queued writes land so this reload sees them.
+        self.writer.flush();
         self.selected_project = Some(id);
         // Another machine may have changed a note since it was fetched.
         self.note_cache.borrow_mut().clear();
-        self.tasks = self.api.list_tasks(id).unwrap_or_default();
-        let notes = self.api.list_notes(id).unwrap_or_default();
-        {
-            let mut cache = self.note_cache.borrow_mut();
-            self.notes = notes
-                .into_iter()
-                .map(|entry| {
-                    cache.insert(entry.note.id, entry.body);
-                    entry.note
-                })
-                .collect();
-        }
-        self.repos = self.api.list_repos(id).unwrap_or_default();
-        self.project_folder_path = self.api.project_folder(id).unwrap_or_default();
+        // The independent lists are fetched concurrently: one server round
+        // trip instead of nine. Note bodies are fetched lazily when opened.
+        let api = self.api.clone();
+        let (
+            tasks,
+            notes,
+            repos,
+            folder,
+            commit_links,
+            issue_links,
+            attachments,
+            run_commands,
+            credentials,
+        ) = std::thread::scope(|scope| {
+            let tasks = scope.spawn(|| api.list_tasks(id));
+            let notes = scope.spawn(|| api.list_notes_meta(id));
+            let repos = scope.spawn(|| api.list_repos(id));
+            let folder = scope.spawn(|| api.project_folder(id));
+            let links = scope.spawn(|| api.list_commit_links(id));
+            let issues = scope.spawn(|| api.list_issue_links(id));
+            let files = scope.spawn(|| api.list_attachments(id));
+            let commands = scope.spawn(|| api.list_run_commands(id));
+            let creds = scope.spawn(|| api.list_credentials(id));
+            (
+                joined(tasks).unwrap_or_default(),
+                joined(notes).unwrap_or_default(),
+                joined(repos).unwrap_or_default(),
+                joined(folder).flatten(),
+                joined(links).unwrap_or_default(),
+                joined(issues).unwrap_or_default(),
+                joined(files).unwrap_or_default(),
+                joined(commands).unwrap_or_default(),
+                joined(creds).unwrap_or_default(),
+            )
+        });
+        self.tasks = tasks;
+        self.notes = notes;
+        self.repos = repos;
+        self.project_folder_path = folder;
+        self.commit_links = commit_links;
+        self.issue_links = issue_links;
+        self.attachments = attachments;
+        self.run_commands = run_commands;
+        self.credentials = credentials;
         self.reload_recent_commits();
-        self.reload_commit_links();
-        self.reload_issue_links();
-        self.reload_attachments();
-        self.reload_run_commands();
-        self.reload_credentials();
     }
 
     /// Every active project's linked repos, in sidebar order, each tagged
-    /// with its project. Read straight from the API, so it does not depend
-    /// on (or change) the selected project; the global repo overview uses it.
+    /// with its project. Read straight from the API (concurrently, one round
+    /// trip), so it does not depend on (or change) the selected project; the
+    /// global repo overview uses it.
     pub fn all_project_repos(&self) -> Vec<(ProjectId, String, Repo)> {
-        self.projects
-            .iter()
-            .flat_map(|p| {
-                self.api
-                    .list_repos(p.id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|repo| (p.id, p.name.clone(), repo))
-            })
-            .collect()
+        let api = self.api.clone();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .projects
+                .iter()
+                .map(|p| {
+                    let api = api.clone();
+                    (p, scope.spawn(move || api.list_repos(p.id)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|(p, handle)| {
+                    handle
+                        .join()
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(move |repo| (p.id, p.name.clone(), repo))
+                })
+                .collect()
+        })
     }
 
     fn reload_commit_links(&mut self) {
@@ -492,7 +595,9 @@ impl AppState {
         };
         let status = link.status;
         let note = link.note.clone();
-        let _ = self.api.update_commit_link(id, status, note.as_deref());
+        self.background(move |api| {
+            let _ = api.update_commit_link(id, status, note.as_deref());
+        });
     }
 
     /// Re-walks every linked repo's history, merged newest-first, for the
@@ -604,7 +709,9 @@ impl AppState {
         note.title = title.to_string();
         note.updated_at = now();
         let saved = note.clone();
-        let _ = self.api.update_note_meta(&saved);
+        self.background(move |api| {
+            let _ = api.update_note_meta(&saved);
+        });
     }
 
     pub fn delete_note(&mut self, id: NoteId) {
@@ -668,8 +775,10 @@ impl AppState {
         let Ok(task) = Task::new(id, project_id, title, now()) else {
             return;
         };
-        if self.api.insert_task(&task).is_ok() {
-            self.select_project(project_id);
+        if let Ok(saved) = self.api.insert_task(&task) {
+            // The task list is ordered by creation time, so the new task goes
+            // last; no full project reload is needed.
+            self.tasks.push(saved);
         }
     }
 
@@ -688,7 +797,9 @@ impl AppState {
         };
         task.set_status(next, now());
         let saved = task.clone();
-        let _ = self.api.update_task(&saved);
+        self.background(move |api| {
+            let _ = api.update_task(&saved);
+        });
         self.mark_dirty(id, |d| d.status = true);
     }
 
@@ -718,49 +829,37 @@ impl AppState {
 
     /// Adds a tag to a task. Returns `Ok(false)` if it already had it
     /// (ignoring case), or a message fit for the UI if the tag is invalid.
+    /// Validated locally (same rule as the server) and saved in the
+    /// background, so the tag appears at once.
     pub fn add_task_tag(&mut self, id: TaskId, tag: &str) -> Result<bool, String> {
-        let Some(task) = self.tasks.iter().find(|t| t.id == id).cloned() else {
+        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
             return Err("Task not found".into());
         };
-        let normalized = devspace_core::normalize_tag(tag).map_err(|e| e.to_string())?;
-        if task.has_tag(&normalized) {
-            return Ok(false);
+        let added = task.add_tag(tag, now()).map_err(|e| e.to_string())?;
+        if added {
+            let tags = task.tags.clone();
+            let updated_at = task.updated_at;
+            self.background(move |api| {
+                let _ = api.set_task_tags(id, &tags, updated_at);
+            });
+            self.mark_dirty(id, |d| d.tags = true);
         }
-        let mut tags = task.tags.clone();
-        tags.push(normalized);
-        let saved = self
-            .api
-            .set_task_tags(id, &tags, now())
-            .map_err(|e| e.message)?;
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
-            task.tags = saved.tags;
-            task.updated_at = saved.updated_at;
-        }
-        self.mark_dirty(id, |d| d.tags = true);
-        Ok(true)
+        Ok(added)
     }
 
     pub fn remove_task_tag(&mut self, id: TaskId, tag: &str) {
-        let Some(task) = self.tasks.iter().find(|t| t.id == id).cloned() else {
+        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
             return;
         };
-        let wanted = tag.trim().to_lowercase();
-        let tags: Vec<String> = task
-            .tags
-            .iter()
-            .filter(|t| t.to_lowercase() != wanted)
-            .cloned()
-            .collect();
-        if tags.len() == task.tags.len() {
+        if !task.remove_tag(tag, now()) {
             return;
         }
-        if let Ok(saved) = self.api.set_task_tags(id, &tags, now()) {
-            if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
-                task.tags = saved.tags;
-                task.updated_at = saved.updated_at;
-            }
-            self.mark_dirty(id, |d| d.tags = true);
-        }
+        let tags = task.tags.clone();
+        let updated_at = task.updated_at;
+        self.background(move |api| {
+            let _ = api.set_task_tags(id, &tags, updated_at);
+        });
+        self.mark_dirty(id, |d| d.tags = true);
     }
 
     /// Every tag used in the selected project with how many tasks carry it,
@@ -789,7 +888,9 @@ impl AppState {
         change(task);
         task.updated_at = now();
         let saved = task.clone();
-        let _ = self.api.update_task(&saved);
+        self.background(move |api| {
+            let _ = api.update_task(&saved);
+        });
     }
 
     pub fn rename_project(&mut self, id: ProjectId, name: &str) {
@@ -798,7 +899,9 @@ impl AppState {
         };
         if project.rename(name, now()).is_ok() {
             let saved = project.clone();
-            let _ = self.api.update_project(&saved);
+            self.background(move |api| {
+                let _ = api.update_project(&saved);
+            });
         }
     }
 
@@ -828,7 +931,9 @@ impl AppState {
         task.title = title.to_string();
         task.updated_at = now;
         let saved = task.clone();
-        let _ = self.api.update_task(&saved);
+        self.background(move |api| {
+            let _ = api.update_task(&saved);
+        });
         self.mark_dirty(id, |d| d.title = true);
     }
 
@@ -847,18 +952,10 @@ impl AppState {
                 self.remove_cached_copy(attachment);
             }
             // Reload rather than patching in memory.
+            self.note_cache.borrow_mut().clear();
             if let Some(project) = self.selected_project {
                 self.tasks = self.api.list_tasks(project).unwrap_or_default();
-                let notes = self.api.list_notes(project).unwrap_or_default();
-                let mut cache = self.note_cache.borrow_mut();
-                cache.clear();
-                self.notes = notes
-                    .into_iter()
-                    .map(|entry| {
-                        cache.insert(entry.note.id, entry.body);
-                        entry.note
-                    })
-                    .collect();
+                self.notes = self.api.list_notes_meta(project).unwrap_or_default();
             }
             self.reload_commit_links();
             self.reload_issue_links();
@@ -876,11 +973,12 @@ impl AppState {
         let id = TaskId(new_id());
         let mut task = Task::new(id, project_id, title, now()).ok()?;
         task.parent_id = Some(parent_id);
-        if self.api.insert_task(&task).is_ok() {
-            self.select_project(project_id);
-            Some(id)
-        } else {
-            None
+        match self.api.insert_task(&task) {
+            Ok(saved) => {
+                self.tasks.push(saved);
+                Some(id)
+            }
+            Err(_) => None,
         }
     }
 
@@ -907,9 +1005,11 @@ impl AppState {
         let Some(project) = self.selected_project else {
             return;
         };
-        if self.api.set_project_folder(project, path).is_ok() {
-            self.project_folder_path = path.map(str::to_string);
-        }
+        self.project_folder_path = path.map(str::to_string);
+        let owned = path.map(str::to_owned);
+        self.background(move |api| {
+            let _ = api.set_project_folder(project, owned.as_deref());
+        });
     }
 
     // --- hooks for settings.rs / ide.rs / workspace_tools.rs -------------

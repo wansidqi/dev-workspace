@@ -17,7 +17,7 @@
 
 use std::io::Read;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use devspace_api::{
     parse_credential_kind, parse_kind, parse_link_status, parse_priority, parse_status,
@@ -210,14 +210,57 @@ pub fn authorized(req: &Request, token: &str) -> bool {
     constant_time_eq(provided.trim().as_bytes(), token.as_bytes())
 }
 
+/// How long a derived vault key stays cached in the server process after a
+/// successful unlock. The desktop app used to hold the unlocked vault for its
+/// whole run; the server does the same, bounded so an idle server drops it.
+const VAULT_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct CachedVault {
+    /// The PIN is kept zeroized only to tell a cache hit from a wrong PIN.
+    pin: Secret<String>,
+    vault: Arc<devspace_storage::Vault>,
+    at: Instant,
+}
+
+/// The unlocked vault key, derived once per PIN and reused until it expires.
+/// It lives only in this process's memory; Argon2id (deliberately slow) runs
+/// again after the TTL or after a restart.
+#[derive(Default)]
+pub struct VaultCache {
+    unlocked: std::sync::Mutex<Option<CachedVault>>,
+}
+
+impl VaultCache {
+    fn get(&self, pin: &str) -> Option<Arc<devspace_storage::Vault>> {
+        // A panic while the lock is held cannot leave the option half-written.
+        let guard = self.unlocked.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = guard.as_ref()?;
+        if cached.at.elapsed() > VAULT_CACHE_TTL {
+            return None;
+        }
+        constant_time_eq(cached.pin.as_bytes(), pin.as_bytes()).then(|| Arc::clone(&cached.vault))
+    }
+
+    fn store(&self, pin: &str, vault: Arc<devspace_storage::Vault>) {
+        let mut guard = self.unlocked.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedVault {
+            pin: Secret::new(pin.to_owned()),
+            vault,
+            at: Instant::now(),
+        });
+    }
+}
+
 /// What a handler works with: the caller's user-scoped connection, the account
-/// id it is scoped to, the object store for note bodies and attachments, and
-/// the clock (injectable for tests).
+/// id it is scoped to, the object store for note bodies and attachments, the
+/// vault cache and the clock (injectable for tests).
 pub struct Context<'a> {
     pub conn: &'a Connection,
     pub objects: &'a dyn ObjectStore,
     pub now: i64,
     pub user_id: i64,
+    /// `None` derives the vault key on every operation (tests).
+    pub vault_cache: Option<&'a VaultCache>,
 }
 
 /// The whole request pipeline: public health check, bearer-token check, then
@@ -248,6 +291,7 @@ where
                 objects,
                 now,
                 user_id,
+                vault_cache: None,
             },
         ),
         Err(e) => {
@@ -270,7 +314,7 @@ pub fn handle(req: &Request, ctx: &Context) -> Response {
         ("PUT", ["projects", id, "folder"]) => put_project_folder(id, req, ctx),
         ("DELETE", ["projects", id, "folder"]) => delete_project_folder(id, ctx),
         ("GET", ["projects", id, "tasks"]) => list_tasks(id, ctx),
-        ("GET", ["projects", id, "notes"]) => list_notes(id, ctx),
+        ("GET", ["projects", id, "notes"]) => list_notes(id, req, ctx),
         ("GET", ["projects", id, "repos"]) => list_repos(id, ctx),
         ("POST", ["projects", id, "repos"]) => create_repo(id, req, ctx),
         ("DELETE", ["repos", id]) => delete_repo(id, ctx),
@@ -769,7 +813,7 @@ fn delete_task(id: &str, ctx: &Context) -> Response {
 
 // ---- notes ----
 
-fn list_notes(id: &str, ctx: &Context) -> Response {
+fn list_notes(id: &str, req: &Request, ctx: &Context) -> Response {
     let project = match project_of(ctx, id) {
         Ok(p) => p,
         Err(r) => return r,
@@ -778,9 +822,20 @@ fn list_notes(id: &str, ctx: &Context) -> Response {
         Ok(n) => n,
         Err(e) => return storage_error(e),
     };
+    // Reading every body from object storage is slow, so clients that fetch
+    // bodies on demand (the desktop app) pass `bodies=false` and get
+    // metadata only; `GET /notes/:id` returns one body.
+    let include_bodies = req.query("bodies") != Some("false");
     let dtos: Vec<NoteDto> = notes
         .iter()
-        .map(|n| NoteDto::from_note(n, read_body_text(ctx.objects, &n.file_path)))
+        .map(|n| {
+            let body = if include_bodies {
+                read_body_text(ctx.objects, &n.file_path)
+            } else {
+                String::new()
+            };
+            NoteDto::from_note(n, body)
+        })
         .collect();
     Response::json(200, &dtos)
 }
@@ -1032,9 +1087,10 @@ fn validation_error(e: devspace_storage::StorageError) -> Response {
     }
 }
 
-/// Derives the vault key from the request's `X-Vault-Pin` header for this one
-/// operation. The key (and PIN) are dropped when the returned vault is.
-fn unlocked_vault(ctx: &Context, req: &Request) -> Result<devspace_storage::Vault, Response> {
+/// The unlocked vault for the request's `X-Vault-Pin` header. Argon2id runs
+/// only when the PIN is not already unlocked in the cache (bounded by
+/// [`VAULT_CACHE_TTL`]).
+fn unlocked_vault(ctx: &Context, req: &Request) -> Result<Arc<devspace_storage::Vault>, Response> {
     let Some(pin) = req.header("x-vault-pin") else {
         return Err(Response::error(
             400,
@@ -1043,6 +1099,11 @@ fn unlocked_vault(ctx: &Context, req: &Request) -> Result<devspace_storage::Vaul
     };
     if pin.len() > MAX_PIN_BYTES {
         return Err(Response::error(400, "the PIN must be 6 digits"));
+    }
+    if let Some(cache) = ctx.vault_cache {
+        if let Some(vault) = cache.get(pin) {
+            return Ok(vault);
+        }
     }
     let record = match VaultRepo::load(ctx.conn) {
         Ok(Some(r)) => r,
@@ -1054,14 +1115,20 @@ fn unlocked_vault(ctx: &Context, req: &Request) -> Result<devspace_storage::Vaul
         }
         Err(e) => return Err(storage_error(e)),
     };
-    match record.unlock(pin) {
-        Ok(v) => Ok(v),
-        Err(devspace_storage::VaultError::WrongPin) => Err(Response::error(403, "wrong PIN")),
-        Err(devspace_storage::VaultError::InvalidPin) => {
-            Err(Response::error(400, "the PIN must be 6 digits"))
+    let vault = match record.unlock(pin) {
+        Ok(v) => Arc::new(v),
+        Err(devspace_storage::VaultError::WrongPin) => {
+            return Err(Response::error(403, "wrong PIN"))
         }
-        Err(e) => Err(Response::error(400, &e.to_string())),
+        Err(devspace_storage::VaultError::InvalidPin) => {
+            return Err(Response::error(400, "the PIN must be 6 digits"))
+        }
+        Err(e) => return Err(Response::error(400, &e.to_string())),
+    };
+    if let Some(cache) = ctx.vault_cache {
+        cache.store(pin, Arc::clone(&vault));
     }
+    Ok(vault)
 }
 
 fn reveal_credential(id: &str, req: &Request, ctx: &Context) -> Response {
@@ -1181,12 +1248,17 @@ fn vault_create(req: &Request, ctx: &Context) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let (record, _vault) = match devspace_storage::VaultRecord::create(&dto.pin) {
+    let (record, vault) = match devspace_storage::VaultRecord::create(&dto.pin) {
         Ok(v) => v,
         Err(e) => return Response::error(400, &e.to_string()),
     };
     match VaultRepo::create(ctx.conn, &record) {
-        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Ok(()) => {
+            if let Some(cache) = ctx.vault_cache {
+                cache.store(&dto.pin, Arc::new(vault));
+            }
+            Response::json(200, &serde_json::json!({ "ok": true }))
+        }
         Err(e @ devspace_storage::StorageError::Domain(_)) => Response::error(409, &e.to_string()),
         Err(e) => storage_error(e),
     }
@@ -1203,7 +1275,12 @@ fn vault_unlock(req: &Request, ctx: &Context) -> Response {
         Err(e) => return storage_error(e),
     };
     match record.unlock(&dto.pin) {
-        Ok(_) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Ok(vault) => {
+            if let Some(cache) = ctx.vault_cache {
+                cache.store(&dto.pin, Arc::new(vault));
+            }
+            Response::json(200, &serde_json::json!({ "ok": true }))
+        }
         Err(devspace_storage::VaultError::WrongPin) => Response::error(403, "wrong PIN"),
         Err(devspace_storage::VaultError::InvalidPin) => {
             Response::error(400, "the PIN must be 6 digits")
@@ -1913,34 +1990,72 @@ fn system_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// How many idle MySQL connections the server keeps for reuse. Opening a
+/// connection over a tunnel costs a handshake round-trip per request, so
+/// requests reuse them instead.
+const MAX_POOLED_CONNECTIONS: usize = 16;
+
 struct Shared {
     storage: Storage,
     user_id: i64,
     token: Secret<String>,
+    /// Idle connections, ready for the next request. A panic while the lock
+    /// is held cannot leave the list half-written, so poisoning is ignored.
+    pool: std::sync::Mutex<Vec<Connection>>,
+    vault: VaultCache,
+}
+
+impl Shared {
+    fn checkout(&self) -> Result<Connection, devspace_storage::StorageError> {
+        let pooled = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        match pooled {
+            Some(conn) => Ok(conn),
+            None => self.storage.connect_as(self.user_id),
+        }
+    }
+
+    fn checkin(&self, conn: Connection) {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < MAX_POOLED_CONNECTIONS {
+            pool.push(conn);
+        }
+    }
 }
 
 /// Serves the API on an already-bound `tiny_http::Server` for the account
-/// `user_id`. Each request is handled on its own thread and opens its own
-/// connection and object store. Never logs headers, bodies, tokens or PINs.
-/// Runs until the process exits (or the server is closed in tests).
+/// `user_id`. Each request is handled on its own thread and reuses a pooled
+/// connection when one is idle. Never logs headers, bodies, tokens or PINs.
+/// Returns when the server stops (for tests, via `Server::unblock`); dropping
+/// the pooled connections closes them.
 pub fn serve_on(
     server: Arc<tiny_http::Server>,
     storage: Storage,
     user_id: i64,
     token: Secret<String>,
-) -> ! {
+) {
     let shared = Arc::new(Shared {
         storage,
         user_id,
         token,
+        pool: std::sync::Mutex::new(Vec::new()),
+        vault: VaultCache::default(),
     });
+    // Warm one connection so the first request does not pay the handshake.
+    if let Ok(conn) = shared.storage.connect_as(shared.user_id) {
+        shared.checkin(conn);
+    }
     loop {
         match server.recv() {
             Ok(request) => {
                 let shared = Arc::clone(&shared);
                 std::thread::spawn(move || serve_request(&shared, request));
             }
-            Err(e) => tracing::warn!(error = %e, "could not accept a connection"),
+            Err(e) => {
+                // `Server::unblock()` (tests) and fatal listener errors both
+                // end the loop.
+                tracing::debug!(error = %e, "server stopped accepting");
+                break;
+            }
         }
     }
 }
@@ -1986,14 +2101,32 @@ fn serve_request(shared: &Shared, mut request: tiny_http::Request) {
         return;
     }
     let req = Request::new(&method, &url, headers, body);
-    let resp = dispatch(
-        &req,
-        shared.token.as_str(),
-        &*shared.storage.objects,
-        shared.user_id,
-        system_now(),
-        || shared.storage.connect_as(shared.user_id),
-    );
+    let resp = if req.method == "GET" && req.path == "/health" {
+        health()
+    } else if !authorized(&req, shared.token.as_str()) {
+        Response::error(401, "missing or invalid bearer token")
+    } else {
+        match shared.checkout() {
+            Ok(conn) => {
+                let resp = handle(
+                    &req,
+                    &Context {
+                        conn: &conn,
+                        objects: &*shared.storage.objects,
+                        now: system_now(),
+                        user_id: shared.user_id,
+                        vault_cache: Some(&shared.vault),
+                    },
+                );
+                shared.checkin(conn);
+                resp
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "database connection failed");
+                Response::error(500, "database connection failed")
+            }
+        }
+    };
     tracing::info!(method = %req.method, path = %req.path, status = resp.status, "request");
     respond(request, resp);
 }
@@ -2028,6 +2161,7 @@ mod tests {
             objects,
             now: 1_800_000_000,
             user_id,
+            vault_cache: None,
         }
     }
 

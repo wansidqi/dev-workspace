@@ -7,16 +7,6 @@ use devspace_storage::new_id;
 use std::path::PathBuf;
 
 impl AppState {
-    /// (Re)loads the selected project's run commands. Called from
-    /// `select_project`.
-    pub(super) fn reload_run_commands(&mut self) {
-        let Some(project) = self.selected_project else {
-            self.run_commands.clear();
-            return;
-        };
-        self.run_commands = self.api.list_run_commands(project).unwrap_or_default();
-    }
-
     /// Builds a validated command: name and command text are trimmed (the
     /// core type rejects empty ones) and a blank working directory means
     /// "use the default".

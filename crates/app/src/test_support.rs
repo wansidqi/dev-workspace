@@ -16,7 +16,10 @@ pub struct TestServer {
     pub client: Client,
     pub paths: WorkspacePaths,
     pub root: PathBuf,
-    /// Kept so the database is dropped after the client is gone.
+    server: Arc<tiny_http::Server>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Kept so the database is dropped after the server thread has ended and
+    /// released its pooled connections.
     _db: ScratchDatabase,
 }
 
@@ -38,13 +41,16 @@ impl TestServer {
             .expect("test server must have an IP address");
         let token = format!("test-token-{nanos}");
         let client = Client::new(&format!("http://{addr}"), &token);
-        std::thread::spawn(move || {
-            devspace_server::serve_on(server, storage, user_id, Secret::new(token))
+        let serving = Arc::clone(&server);
+        let thread = std::thread::spawn(move || {
+            devspace_server::serve_on(serving, storage, user_id, Secret::new(token))
         });
         Self {
             client,
             paths: WorkspacePaths::new(root.join("data")),
             root,
+            server,
+            thread: Some(thread),
             _db: db,
         }
     }
@@ -59,6 +65,12 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
+        // Stop the server and wait for its pooled MySQL connections to close
+        // before the scratch database is dropped.
+        self.server.unblock();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

@@ -48,5 +48,6 @@ fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("could not listen on {}: {e}", cfg.bind))?,
     );
     tracing::info!(bind = %cfg.bind, account = %user.email, "devspace-server listening");
-    devspace_server::serve_on(server, storage, user.id, cfg.token)
+    devspace_server::serve_on(server, storage, user.id, cfg.token);
+    Ok(())
 }

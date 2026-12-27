@@ -36,15 +36,26 @@ impl AppState {
     /// Projects with no linked git repo have no commits to report, so they
     /// are left out of the timesheet.
     pub fn timesheet_projects(&self) -> Vec<TimesheetProject> {
-        self.projects
-            .iter()
-            .map(|p| TimesheetProject {
-                id: p.id,
-                name: p.name.clone(),
-                repos: self.api.list_repos(p.id).unwrap_or_default(),
-            })
-            .filter(|p| !p.repos.is_empty())
-            .collect()
+        let api = self.api.clone();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .projects
+                .iter()
+                .map(|p| {
+                    let api = api.clone();
+                    (p, scope.spawn(move || api.list_repos(p.id)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|(p, handle)| TimesheetProject {
+                    id: p.id,
+                    name: p.name.clone(),
+                    repos: handle.join().ok().and_then(|r| r.ok()).unwrap_or_default(),
+                })
+                .filter(|p| !p.repos.is_empty())
+                .collect()
+        })
     }
 
     /// The saved lines of every active project for `month`.
