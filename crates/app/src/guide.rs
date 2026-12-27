@@ -48,6 +48,7 @@ pub const TOPICS: &[Topic] = &[
     topic!("timesheet", "Timesheet", "timesheet.md"),
     topic!("search", "Search, palette and shortcuts", "search.md"),
     topic!("settings", "Settings and data", "settings.md"),
+    topic!("mobile", "Mobile companion", "mobile.md"),
 ];
 
 /// The topic shown when the guide first opens.

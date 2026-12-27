@@ -1,0 +1,7 @@
+{
+  "extends": "nitro-ui-cli/tsconfig.json",
+  "compilerOptions": {
+    "types": ["nitro-ui-runtime", "nitro-ui-material-symbols"]
+  },
+  "include": ["src", "nitro-env.d.ts"]
+}

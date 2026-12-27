@@ -48,6 +48,10 @@ Accounts are shared through the database: sign in with the same Google account o
 - Repository paths and project folders belong to each computer. A repository linked elsewhere shows as unreadable; there is no way yet to set its path without linking it again, which removes its commit mappings.
 - Saved credentials open on every computer with your PIN. See [Credentials vault](topic:credentials).
 
+## Phone companion
+
+The companion phone app lives in the `mobile` folder of this project. It shows your projects, tasks, notes and timesheet on iOS and Android, with the vault in metadata-only form. It runs on sample data until pointed at a sync server (there is no sync server in this project yet; the desktop app talks to MySQL and object storage directly). See [Mobile companion](topic:mobile).
+
 ## Backup, export and import
 
 The app has no backup, export or import for now. Back up the MySQL database and the storage bucket with your server's own tools.

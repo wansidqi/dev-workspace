@@ -1,0 +1,124 @@
+import type {
+  Attachment, CommitLink, CredentialMeta, Note, Project, Repo, Task, TimesheetRow,
+} from './domain'
+import type { DemoData } from './demo'
+
+// REST client for the DevSpace sync API.
+//
+// There is no API server in the desktop repo today: the GPUI app talks to
+// MySQL + object storage directly. This client defines the contract a small
+// server must implement (see README.md "Sync API contract") so mobile can
+// sync with the same database. Until a base URL is configured in Settings,
+// the app runs on the seeded local store (demo.ts) and never calls this.
+//
+// Ids travel as strings (BIGINT precision). Writes are best-effort from the
+// UI's point of view: the local store is updated first, then the request is
+// sent; failures are reported to the caller and shown in Settings.
+
+export interface ApiConfig {
+  baseUrl: string
+  token: string | null
+}
+
+function url(config: ApiConfig, path: string): string {
+  return `${config.baseUrl.replace(/\/+$/, '')}${path}`
+}
+
+type FetchInit = NonNullable<Parameters<typeof fetch>[1]>
+
+async function request<T>(config: ApiConfig, path: string, init?: FetchInit): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (config.token !== null && config.token !== '') headers.Authorization = `Bearer ${config.token}`
+  let response: Awaited<ReturnType<typeof fetch>>
+  try {
+    response = await fetch(url(config, path), { ...init, headers: { ...headers, ...(init?.headers ?? {}) } })
+  } catch {
+    throw new Error('Could not reach the server. Check the base URL in Settings.')
+  }
+  if (!response.ok) throw new Error(`Server answered with status ${response.status} for ${path}`)
+  return (await response.json()) as T
+}
+
+const json = (body: unknown): FetchInit => ({
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+const patch = (body: unknown): FetchInit => ({
+  method: 'PATCH',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+export async function ping(config: ApiConfig): Promise<void> {
+  await request<unknown>(config, '/health')
+}
+
+export async function loadAll(config: ApiConfig): Promise<DemoData> {
+  const projects = await request<Project[]>(config, '/projects?includeArchived=true')
+  const perProject = await Promise.all(projects.map(async (p) => {
+    const [tasks, notes, repos, attachments, credentials, timesheetRows] = await Promise.all([
+      request<Task[]>(config, `/projects/${p.id}/tasks`),
+      request<Note[]>(config, `/projects/${p.id}/notes`),
+      request<Repo[]>(config, `/projects/${p.id}/repos`),
+      request<Attachment[]>(config, `/projects/${p.id}/attachments`),
+      request<CredentialMeta[]>(config, `/projects/${p.id}/credentials`),
+      request<TimesheetRow[]>(config, `/projects/${p.id}/timesheet`),
+    ])
+    return { tasks, notes, repos, attachments, credentials, timesheetRows }
+  }))
+  const commitLinks = await request<CommitLink[]>(config, '/commit-links')
+  const merge = <K extends keyof DemoData>(key: K): DemoData[K] =>
+    perProject.flatMap((x) => x[key as 'tasks']) as DemoData[K]
+  return {
+    projects,
+    tasks: merge('tasks'),
+    notes: merge('notes'),
+    repos: merge('repos'),
+    attachments: merge('attachments'),
+    credentials: merge('credentials'),
+    commitLinks,
+    timesheetRows: merge('timesheetRows'),
+  }
+}
+
+export function pushProject(config: ApiConfig, project: Project): Promise<unknown> {
+  return request(config, '/projects', json(project))
+}
+
+export function patchProject(config: ApiConfig, id: string, body: Partial<Project>): Promise<unknown> {
+  return request(config, `/projects/${id}`, patch(body))
+}
+
+export function pushTask(config: ApiConfig, task: Task): Promise<unknown> {
+  return request(config, '/tasks', json(task))
+}
+
+export function patchTask(config: ApiConfig, id: string, body: Partial<Task>): Promise<unknown> {
+  return request(config, `/tasks/${id}`, patch(body))
+}
+
+export function deleteTask(config: ApiConfig, id: string): Promise<unknown> {
+  return request(config, `/tasks/${id}`, { method: 'DELETE' })
+}
+
+export function pushNote(config: ApiConfig, note: Note): Promise<unknown> {
+  return request(config, '/notes', json(note))
+}
+
+export function patchNote(config: ApiConfig, id: string, body: { title?: string; kind?: Note['kind']; body?: string }): Promise<unknown> {
+  return request(config, `/notes/${id}`, patch(body))
+}
+
+/** Metadata only — the server never lists secret values. */
+export function pushCredentialMeta(config: ApiConfig, credential: CredentialMeta): Promise<unknown> {
+  return request(config, '/credentials', json(credential))
+}
+
+/** The one call that returns a secret. The server should audit-log it; the
+ * client shows the value briefly and never persists it. */
+export function revealCredential(config: ApiConfig, id: string): Promise<{ value: string }> {
+  return request<{ value: string }>(config, `/credentials/${id}/secret`)
+}
+

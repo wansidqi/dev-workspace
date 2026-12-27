@@ -1,0 +1,6 @@
+{
+  "name": "DevSpace",
+  "bundler": {
+    "plugins": ["nitro-ui-material-symbols/bundler"]
+  }
+}
