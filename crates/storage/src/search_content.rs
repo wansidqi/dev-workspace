@@ -17,6 +17,9 @@ const MAX_NOTES_SCANNED: usize = 400;
 const MAX_NOTE_BYTES: u64 = 512 * 1024;
 /// Bytes read across one whole search.
 const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+/// Note bodies read from object storage at once. Each read is a network round
+/// trip, so a small pool hides the latency without loading many bodies.
+const READ_WORKERS: usize = 8;
 /// Shorter queries match too much to be useful.
 const MIN_QUERY_CHARS: usize = 2;
 const MAX_WORDS: usize = 6;
@@ -71,9 +74,8 @@ fn match_snippet(content: &str, words: &[String]) -> Option<String> {
     ))
 }
 
-/// Reads up to `cap` bytes of an object as text. `None` when it cannot be
-/// read.
-fn read_note_text(objects: &dyn ObjectStore, key: &str, cap: u64) -> Option<(String, u64)> {
+/// Reads up to `cap` bytes of an object. `None` when it cannot be read.
+fn read_note_bytes(objects: &dyn ObjectStore, key: &str, cap: u64) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     objects
         .get(key)
@@ -81,8 +83,7 @@ fn read_note_text(objects: &dyn ObjectStore, key: &str, cap: u64) -> Option<(Str
         .take(cap)
         .read_to_end(&mut buf)
         .ok()?;
-    let read = buf.len() as u64;
-    Some((String::from_utf8_lossy(&buf).into_owned(), read))
+    Some(buf)
 }
 
 impl NoteRepo {
@@ -97,54 +98,103 @@ impl NoteRepo {
         skip: &[NoteId],
         limit: usize,
     ) -> Result<Vec<NoteTextHit>, StorageError> {
-        let words = words(text);
-        if words.is_empty() || limit == 0 {
-            return Ok(Vec::new());
-        }
-        let user = conn.user_id()?;
-        let rows = conn.query(
-            "SELECT n.id, n.project_id, p.name, n.task_id, n.title, n.object_key
-             FROM notes n JOIN projects p ON p.id = n.project_id
-             WHERE p.archived = 0 AND p.user_id = ?1
-             ORDER BY n.updated_at DESC, n.id DESC LIMIT ?2",
-            params![user, MAX_NOTES_SCANNED as u64],
-            |row| {
-                Ok((
-                    NoteHit {
-                        note_id: NoteId(row.get(0)?),
-                        project_id: ProjectId(row.get(1)?),
-                        project_name: row.get(2)?,
-                        task_id: row.get::<Option<i64>>(3)?.map(TaskId),
-                        title: row.get(4)?,
-                    },
-                    row.get::<String>(5)?,
-                ))
-            },
-        )?;
+        search_contents_bounded(conn, objects, text, skip, limit, MAX_TOTAL_BYTES)
+    }
+}
 
-        let mut out = Vec::new();
-        let mut budget = MAX_TOTAL_BYTES;
-        for (hit, key) in rows {
-            if skip.contains(&hit.note_id) {
-                continue;
-            }
-            let Some((content, read)) = read_note_text(objects, &key, MAX_NOTE_BYTES.min(budget))
-            else {
-                continue;
-            };
-            budget = budget.saturating_sub(read);
-            if let Some(snippet) = match_snippet(&content, &words) {
-                out.push(NoteTextHit { hit, snippet });
-                if out.len() >= limit {
-                    break;
-                }
-            }
+/// [`NoteRepo::search_contents`] with an explicit total byte budget so tests
+/// can exercise budget exhaustion without 32 MiB of note bodies.
+///
+/// Bodies are read in parallel batches of [`READ_WORKERS`], then folded in
+/// newest-first order under the same per-note and total byte limits as a
+/// sequential scan: a note's bytes are clipped to the remaining budget before
+/// matching, exactly as `take(cap)` would have done, so results are identical
+/// to a sequential pass. Bytes fetched beyond the budget come only from the
+/// last batch and are bounded by `READ_WORKERS * MAX_NOTE_BYTES`.
+fn search_contents_bounded(
+    conn: &Connection,
+    objects: &dyn ObjectStore,
+    text: &str,
+    skip: &[NoteId],
+    limit: usize,
+    total_budget: u64,
+) -> Result<Vec<NoteTextHit>, StorageError> {
+    let words = words(text);
+    if words.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let user = conn.user_id()?;
+    let rows = conn.query(
+        "SELECT n.id, n.project_id, p.name, n.task_id, n.title, n.object_key
+         FROM notes n JOIN projects p ON p.id = n.project_id
+         WHERE p.archived = 0 AND p.user_id = ?1
+         ORDER BY n.updated_at DESC, n.id DESC LIMIT ?2",
+        params![user, MAX_NOTES_SCANNED as u64],
+        |row| {
+            Ok((
+                NoteHit {
+                    note_id: NoteId(row.get(0)?),
+                    project_id: ProjectId(row.get(1)?),
+                    project_name: row.get(2)?,
+                    task_id: row.get::<Option<i64>>(3)?.map(TaskId),
+                    title: row.get(4)?,
+                },
+                row.get::<String>(5)?,
+            ))
+        },
+    )?;
+    let candidates: Vec<(NoteHit, String)> = rows
+        .into_iter()
+        .filter(|(hit, _)| !skip.contains(&hit.note_id))
+        .collect();
+
+    let mut out = Vec::new();
+    let mut budget = total_budget;
+    for batch in candidates.chunks(READ_WORKERS) {
+        if budget == 0 {
+            break;
+        }
+        // No note in this batch needs more than what is left now; the fold
+        // below clips notes after an earlier match or large body used some up.
+        let cap = MAX_NOTE_BYTES.min(budget);
+        let reads: Vec<Option<Vec<u8>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|(_, key)| {
+                    let key = key.as_str();
+                    scope.spawn(move || read_note_bytes(objects, key, cap))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().ok().flatten())
+                .collect()
+        });
+        for ((hit, _), read) in batch.iter().zip(reads) {
             if budget == 0 {
                 break;
             }
+            let Some(mut bytes) = read else {
+                continue;
+            };
+            let allowed = MAX_NOTE_BYTES.min(budget) as usize;
+            if bytes.len() > allowed {
+                bytes.truncate(allowed);
+            }
+            budget = budget.saturating_sub(bytes.len() as u64);
+            let content = String::from_utf8_lossy(&bytes);
+            if let Some(snippet) = match_snippet(&content, &words) {
+                out.push(NoteTextHit {
+                    hit: hit.clone(),
+                    snippet,
+                });
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
         }
-        Ok(out)
     }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -249,5 +299,44 @@ mod tests {
         conn.execute("UPDATE projects SET archived = 1 WHERE id = 2", params![])
             .unwrap();
         assert_eq!(search("nginx", &[]), ["n1"]);
+    }
+
+    fn titles(hits: &[NoteTextHit]) -> Vec<&str> {
+        hits.iter().map(|h| h.hit.title.as_str()).collect()
+    }
+
+    #[test]
+    fn parallel_batches_keep_newest_first_order_skip_and_limit() {
+        let (conn, store) = setup();
+        // More notes than one worker batch, newest first = highest id.
+        for id in 1..=20 {
+            add_note(&conn, &store, id, 1, &format!("needle {id}"));
+        }
+        let hits = NoteRepo::search_contents(&conn, &store, "needle", &[], 5).unwrap();
+        assert_eq!(titles(&hits), ["n20", "n19", "n18", "n17", "n16"]);
+
+        let skip = [NoteId(20), NoteId(18), NoteId(16)];
+        let hits = NoteRepo::search_contents(&conn, &store, "needle", &skip, 4).unwrap();
+        assert_eq!(titles(&hits), ["n19", "n17", "n15", "n14"]);
+    }
+
+    #[test]
+    fn byte_budget_is_applied_in_newest_first_order() {
+        let (conn, store) = setup();
+        // Newest note 3: 6 bytes. Note 2: 11 bytes with the word at the end.
+        // Note 1: 6 bytes.
+        add_note(&conn, &store, 1, 1, "needle");
+        add_note(&conn, &store, 2, 1, "aaaaaneedle");
+        add_note(&conn, &store, 3, 1, "needle");
+
+        // 10 bytes: note 3 fully (6), then only "aaaa" of note 2, so no match
+        // and the budget is spent before note 1.
+        let hits = search_contents_bounded(&conn, &store, "needle", &[], 10, 10).unwrap();
+        assert_eq!(titles(&hits), ["n3"]);
+
+        // 21 bytes: note 3 (6) + full note 2 (11) match; only 4 bytes of note 1
+        // are allowed, so it does not match.
+        let hits = search_contents_bounded(&conn, &store, "needle", &[], 10, 21).unwrap();
+        assert_eq!(titles(&hits), ["n3", "n2"]);
     }
 }

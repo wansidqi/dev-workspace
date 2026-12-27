@@ -77,6 +77,15 @@ export interface Note {
   body: string
   objectKey: string | null
   updatedAt: number
+  /** Local-only hydration flag (never sent to the server). False when the note
+   * came from `GET /projects/:id/notes?bodies=false` and `body` has not been
+   * fetched yet; undefined counts as loaded (demo notes, older persisted data). */
+  bodyLoaded?: boolean
+}
+
+/** True when `note.body` is safe to render, search or edit. */
+export function isNoteBodyLoaded(note: Note): boolean {
+  return note.bodyLoaded !== false
 }
 
 export interface Repo {

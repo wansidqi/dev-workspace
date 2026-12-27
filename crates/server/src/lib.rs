@@ -147,14 +147,31 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A response: JSON (or an error body `{"error":"..."}`), or raw bytes for
-/// attachment downloads. Messages never contain secrets, tokens or PINs.
-#[derive(Debug, Clone)]
+/// A streaming body copied straight to the client instead of buffered.
+struct StreamBody {
+    reader: Box<dyn Read + Send>,
+    /// Declared size, used for `Content-Length`; `None` falls back to chunked.
+    len: Option<usize>,
+}
+
+impl std::fmt::Debug for StreamBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamBody")
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+/// A response: JSON (or an error body `{"error":"..."}`), raw bytes, or a
+/// streaming attachment download. Messages never contain secrets, tokens or
+/// PINs.
+#[derive(Debug)]
 pub struct Response {
     pub status: u16,
     pub body: String,
     pub binary: Option<Vec<u8>>,
     pub content_type: &'static str,
+    stream: Option<StreamBody>,
 }
 
 impl Response {
@@ -165,6 +182,7 @@ impl Response {
                 .unwrap_or_else(|_| "{\"error\":\"could not encode JSON\"}".to_owned()),
             binary: None,
             content_type: JSON_TYPE,
+            stream: None,
         }
     }
 
@@ -178,7 +196,39 @@ impl Response {
             body: String::new(),
             binary: Some(data),
             content_type,
+            stream: None,
         }
+    }
+
+    /// A response whose body is read from `reader` as it is sent, avoiding
+    /// holding a large attachment in memory. `len` enables `Content-Length`.
+    pub fn stream(
+        status: u16,
+        content_type: &'static str,
+        reader: Box<dyn Read + Send>,
+        len: Option<usize>,
+    ) -> Self {
+        Self {
+            status,
+            body: String::new(),
+            binary: None,
+            content_type,
+            stream: Some(StreamBody { reader, len }),
+        }
+    }
+
+    /// Reads the whole body (buffered bytes or stream) for handler tests.
+    #[cfg(test)]
+    fn collect_bytes(&mut self) -> Vec<u8> {
+        if let Some(bytes) = &self.binary {
+            return bytes.clone();
+        }
+        if let Some(stream) = &mut self.stream {
+            let mut out = Vec::new();
+            let _ = stream.reader.read_to_end(&mut out);
+            return out;
+        }
+        self.body.as_bytes().to_vec()
     }
 }
 
@@ -1560,57 +1610,54 @@ fn delete_note(id: &str, ctx: &Context) -> Response {
     Response::json(200, &serde_json::json!({ "ok": true }))
 }
 
-fn upload_attachment(project_id: &str, req: &Request, ctx: &Context) -> Response {
-    let project = match project_of(ctx, project_id) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+/// Validates an attachment upload's project, query parameters and task link
+/// and builds the row to insert. Shared by the buffered `handle` path and the
+/// streaming HTTP path so both reject the same requests the same way.
+fn prepare_attachment_upload(
+    project_id: &str,
+    req: &Request,
+    ctx: &Context,
+) -> Result<Attachment, Response> {
+    let project = project_of(ctx, project_id)?;
     let id = match req.query("id").map(id_of) {
         Some(Ok(v)) => v,
-        Some(Err(r)) => return r,
-        None => return Response::error(400, "id query parameter is required"),
+        Some(Err(r)) => return Err(r),
+        None => return Err(Response::error(400, "id query parameter is required")),
     };
     let Some(name) = req.query("name") else {
-        return Response::error(400, "name query parameter is required");
+        return Err(Response::error(400, "name query parameter is required"));
     };
     let task_id = match req.query("taskId") {
         Some(text) => {
-            let tid = TaskId(match id_of(text) {
-                Ok(v) => v,
-                Err(r) => return r,
-            });
+            let tid = TaskId(id_of(text)?);
             match TaskRepo::get(ctx.conn, tid) {
                 Ok(Some(task)) if task.project_id == project.id => Some(tid),
-                Ok(Some(_)) => return Response::error(400, "task belongs to another project"),
-                Ok(None) => return Response::error(400, "task not found"),
-                Err(e) => return storage_error(e),
+                Ok(Some(_)) => return Err(Response::error(400, "task belongs to another project")),
+                Ok(None) => return Err(Response::error(400, "task not found")),
+                Err(e) => return Err(storage_error(e)),
             }
         }
         None => None,
     };
     let key = object_key(&project.name, "attachments", &sanitize_file_name(name));
-    let size = req.body.len() as u64;
-    let mut reader = req.body.as_slice();
-    if let Err(e) = ctx.objects.put(&key, &mut reader, size) {
-        return storage_error(e);
-    }
-    let mut attachment = match Attachment::new(
+    let mut attachment = Attachment::new(
         AttachmentId(id),
         project.id,
         name.to_owned(),
-        key.clone(),
+        key,
         false,
         ctx.now,
-    ) {
-        Ok(a) => a,
-        Err(e) => {
-            let _ = ctx.objects.delete(&key);
-            return Response::error(400, &e.to_string());
-        }
-    };
+    )
+    .map_err(|e| Response::error(400, &e.to_string()))?;
     attachment.task_id = task_id;
-    if let Err(e) = AttachmentRepo::insert(ctx.conn, &attachment, size) {
-        let _ = ctx.objects.delete(&key);
+    Ok(attachment)
+}
+
+/// Inserts the attachment row after its bytes are stored and builds the 201
+/// response, removing the stored object when the row cannot be written.
+fn finish_attachment_upload(ctx: &Context, attachment: &Attachment, size: u64) -> Response {
+    if let Err(e) = AttachmentRepo::insert(ctx.conn, attachment, size) {
+        let _ = ctx.objects.delete(&attachment.file_path);
         return storage_error(e);
     }
     Response::json(
@@ -1626,6 +1673,19 @@ fn upload_attachment(project_id: &str, req: &Request, ctx: &Context) -> Response
             created_at: attachment.created_at,
         },
     )
+}
+
+fn upload_attachment(project_id: &str, req: &Request, ctx: &Context) -> Response {
+    let attachment = match prepare_attachment_upload(project_id, req, ctx) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let size = req.body.len() as u64;
+    let mut reader = req.body.as_slice();
+    if let Err(e) = ctx.objects.put(&attachment.file_path, &mut reader, size) {
+        return storage_error(e);
+    }
+    finish_attachment_upload(ctx, &attachment, size)
 }
 
 fn delete_attachment(id: &str, ctx: &Context) -> Response {
@@ -1645,6 +1705,18 @@ fn delete_attachment(id: &str, ctx: &Context) -> Response {
     Response::json(200, &serde_json::json!({ "ok": true }))
 }
 
+/// Stored size of one attachment, used as the download's `Content-Length`.
+/// `AttachmentRepo::get` does not return sizes, so look it up in the
+/// project's size listing; `None` falls back to a chunked response.
+fn attachment_size(ctx: &Context, attachment: &Attachment) -> Result<Option<usize>, Response> {
+    let listed = AttachmentRepo::list_for_project_with_sizes(ctx.conn, attachment.project_id)
+        .map_err(storage_error)?;
+    Ok(listed
+        .into_iter()
+        .find(|(a, _)| a.id == attachment.id)
+        .and_then(|(_, size)| usize::try_from(size).ok()))
+}
+
 fn attachment_content(id: &str, ctx: &Context) -> Response {
     let aid = AttachmentId(match id_of(id) {
         Ok(v) => v,
@@ -1655,14 +1727,15 @@ fn attachment_content(id: &str, ctx: &Context) -> Response {
         Ok(None) => return Response::error(404, "attachment not found"),
         Err(e) => return storage_error(e),
     };
-    let Ok(mut reader) = ctx.objects.get(&attachment.file_path) else {
-        return Response::error(404, "attachment contents not found");
+    let size = match attachment_size(ctx, &attachment) {
+        Ok(size) => size,
+        Err(r) => return r,
     };
-    let mut bytes = Vec::new();
-    if reader.read_to_end(&mut bytes).is_err() {
-        return Response::error(500, "could not read the attachment");
-    }
-    Response::bytes(200, "application/octet-stream", bytes)
+    let reader = match ctx.objects.get(&attachment.file_path) {
+        Ok(r) => r,
+        Err(_) => return Response::error(404, "attachment contents not found"),
+    };
+    Response::stream(200, "application/octet-stream", reader, size)
 }
 
 // ---- issue links ----
@@ -2060,16 +2133,53 @@ pub fn serve_on(
     }
 }
 
-fn body_limit(req: &Request) -> usize {
-    if req.method == "POST"
+fn is_attachment_upload(req: &Request) -> bool {
+    req.method == "POST"
         && req.segments.len() == 3
         && req.segments[0] == "projects"
         && req.segments[2] == "attachments"
-    {
+}
+
+fn body_limit(req: &Request) -> usize {
+    if is_attachment_upload(req) {
         MAX_UPLOAD_BYTES
     } else {
         MAX_BODY_BYTES
     }
+}
+
+/// Streams an attachment upload from the HTTP connection straight into object
+/// storage instead of buffering up to 256 MiB in memory. The caller has
+/// already checked the bearer token and the declared length.
+fn stream_attachment_upload(
+    shared: &Shared,
+    conn: &Connection,
+    probe: &Request,
+    request: &mut tiny_http::Request,
+    len: usize,
+) -> Response {
+    let Some(project_id) = probe.segments.get(1) else {
+        return Response::error(404, "not found");
+    };
+    let ctx = Context {
+        conn,
+        objects: &*shared.storage.objects,
+        now: system_now(),
+        user_id: shared.user_id,
+        vault_cache: Some(&shared.vault),
+    };
+    let attachment = match prepare_attachment_upload(project_id, probe, &ctx) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let mut reader = request.as_reader();
+    if let Err(e) = ctx
+        .objects
+        .put(&attachment.file_path, &mut reader, len as u64)
+    {
+        return storage_error(e);
+    }
+    finish_attachment_upload(&ctx, &attachment, len as u64)
 }
 
 fn serve_request(shared: &Shared, mut request: tiny_http::Request) {
@@ -2085,10 +2195,50 @@ fn serve_request(shared: &Shared, mut request: tiny_http::Request) {
             )
         })
         .collect();
-    let probe = Request::new(&method, &url, Vec::new(), Vec::new());
+    let probe = Request::new(&method, &url, headers.clone(), Vec::new());
+    // The public health check and the bearer-token check run before any body
+    // is read and before a database connection or object operation.
+    let early = if probe.method == "GET" && probe.path == "/health" {
+        Some(health())
+    } else if !authorized(&probe, shared.token.as_str()) {
+        Some(Response::error(401, "missing or invalid bearer token"))
+    } else {
+        None
+    };
+    if let Some(resp) = early {
+        tracing::info!(method = %probe.method, path = %probe.path, status = resp.status, "request");
+        respond(request, resp);
+        return;
+    }
     let limit = body_limit(&probe);
-    if request.body_length().is_some_and(|len| len > limit) {
+    let declared_length = request.body_length();
+    if declared_length.is_some_and(|len| len > limit) {
+        tracing::info!(method = %probe.method, path = %probe.path, status = 413, "request");
         respond(request, Response::error(413, "request body too large"));
+        return;
+    }
+    if is_attachment_upload(&probe) {
+        let Some(len) = declared_length else {
+            tracing::info!(method = %probe.method, path = %probe.path, status = 411, "request");
+            respond(
+                request,
+                Response::error(411, "Content-Length is required for attachment uploads"),
+            );
+            return;
+        };
+        let resp = match shared.checkout() {
+            Ok(conn) => {
+                let resp = stream_attachment_upload(shared, &conn, &probe, &mut request, len);
+                shared.checkin(conn);
+                resp
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "database connection failed");
+                Response::error(500, "database connection failed")
+            }
+        };
+        tracing::info!(method = %probe.method, path = %probe.path, status = resp.status, "request");
+        respond(request, resp);
         return;
     }
     let mut body = Vec::new();
@@ -2097,34 +2247,29 @@ fn serve_request(shared: &Shared, mut request: tiny_http::Request) {
         .take((limit + 1) as u64)
         .read_to_end(&mut body);
     if read.is_err() || body.len() > limit {
+        tracing::info!(method = %probe.method, path = %probe.path, status = 413, "request");
         respond(request, Response::error(413, "request body too large"));
         return;
     }
     let req = Request::new(&method, &url, headers, body);
-    let resp = if req.method == "GET" && req.path == "/health" {
-        health()
-    } else if !authorized(&req, shared.token.as_str()) {
-        Response::error(401, "missing or invalid bearer token")
-    } else {
-        match shared.checkout() {
-            Ok(conn) => {
-                let resp = handle(
-                    &req,
-                    &Context {
-                        conn: &conn,
-                        objects: &*shared.storage.objects,
-                        now: system_now(),
-                        user_id: shared.user_id,
-                        vault_cache: Some(&shared.vault),
-                    },
-                );
-                shared.checkin(conn);
-                resp
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "database connection failed");
-                Response::error(500, "database connection failed")
-            }
+    let resp = match shared.checkout() {
+        Ok(conn) => {
+            let resp = handle(
+                &req,
+                &Context {
+                    conn: &conn,
+                    objects: &*shared.storage.objects,
+                    now: system_now(),
+                    user_id: shared.user_id,
+                    vault_cache: Some(&shared.vault),
+                },
+            );
+            shared.checkin(conn);
+            resp
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "database connection failed");
+            Response::error(500, "database connection failed")
         }
     };
     tracing::info!(method = %req.method, path = %req.path, status = resp.status, "request");
@@ -2132,13 +2277,29 @@ fn serve_request(shared: &Shared, mut request: tiny_http::Request) {
 }
 
 fn respond(request: tiny_http::Request, resp: Response) {
-    let mut response = match resp.binary {
-        Some(bytes) => tiny_http::Response::from_data(bytes),
-        None => tiny_http::Response::from_string(resp.body),
-    }
-    .with_status_code(resp.status);
-    if let Ok(header) =
-        tiny_http::Header::from_bytes(&b"Content-Type"[..], resp.content_type.as_bytes())
+    let Response {
+        status,
+        body,
+        binary,
+        content_type,
+        stream,
+    } = resp;
+    let (reader, len): (Box<dyn Read + Send>, Option<usize>) = if let Some(stream) = stream {
+        (stream.reader, stream.len)
+    } else if let Some(bytes) = binary {
+        let len = bytes.len();
+        (Box::new(std::io::Cursor::new(bytes)), Some(len))
+    } else {
+        let bytes = body.into_bytes();
+        let len = bytes.len();
+        (Box::new(std::io::Cursor::new(bytes)), Some(len))
+    };
+    let mut response =
+        tiny_http::Response::new(tiny_http::StatusCode(status), Vec::new(), reader, len, None)
+            // tiny_http switches to chunked encoding at 32 KiB by default; keep the
+            // declared Content-Length for streamed downloads instead.
+            .with_chunked_threshold(usize::MAX);
+    if let Ok(header) = tiny_http::Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes())
     {
         response.add_header(header);
     }
@@ -2789,9 +2950,9 @@ mod tests {
         let att = json_body(&uploaded);
         assert_eq!(att["name"], "hello world.txt");
         assert_eq!(att["sizeBytes"], 11);
-        let content = handle(&req("GET", "/attachments/50/content", ""), &c);
+        let mut content = handle(&req("GET", "/attachments/50/content", ""), &c);
         assert_eq!(content.status, 200);
-        assert_eq!(content.binary.as_deref(), Some(&b"hello bytes"[..]));
+        assert_eq!(content.collect_bytes().as_slice(), b"hello bytes");
         assert_eq!(
             handle(&req("DELETE", "/attachments/50", ""), &c).status,
             200
@@ -2851,6 +3012,141 @@ mod tests {
         assert_eq!(loaded["remarks"], "note");
         assert_eq!(loaded["tables"][0]["rows"][0]["commits"][0]["lines"], 10);
         assert_eq!(loaded["tables"][0]["rows"][0]["hours"], 2.5);
+    }
+
+    fn http_exchange(
+        addr: std::net::SocketAddr,
+        head: &str,
+        body: &[u8],
+    ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("response header terminator");
+        let header_text = String::from_utf8_lossy(&raw[..split]);
+        let mut lines = header_text.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .expect("response status line");
+        let headers = lines
+            .filter_map(|line| {
+                line.split_once(": ")
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.to_owned()))
+            })
+            .collect();
+        (status, headers, raw[split + 4..].to_vec())
+    }
+
+    fn http_call(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        content_type: &str,
+        body: &[u8],
+    ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if let Some(token) = token {
+            head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        head.push_str(&format!(
+            "Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        ));
+        http_exchange(addr, &head, body)
+    }
+
+    #[test]
+    fn attachment_upload_and_download_stream_over_http() {
+        let (storage, user_id, _db) = devspace_storage::scratch_storage();
+        let token = "stream-test-token";
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr().to_ip().unwrap();
+        let serving = Arc::clone(&server);
+        let thread = std::thread::spawn(move || {
+            serve_on(serving, storage, user_id, Secret::new(token.to_owned()));
+        });
+
+        let (status, _, body) = http_call(
+            addr,
+            "POST",
+            "/projects",
+            Some(token),
+            "application/json",
+            br#"{"id":"1","name":"P"}"#,
+        );
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+
+        // Unauthorized uploads are rejected without touching the handler.
+        let (status, _, _) = http_call(
+            addr,
+            "POST",
+            "/projects/1/attachments?id=50&name=no.txt",
+            None,
+            "application/octet-stream",
+            b"",
+        );
+        assert_eq!(status, 401);
+
+        // Oversized declared uploads get 413 before their body is read.
+        let oversized = format!(
+            "POST /projects/1/attachments?id=51&name=big.bin HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
+            MAX_UPLOAD_BYTES + 1
+        );
+        let (status, _, _) = http_exchange(addr, &oversized, &[]);
+        assert_eq!(status, 413);
+
+        // Chunked uploads have no length for object storage: 411.
+        let chunked = format!(
+            "POST /projects/1/attachments?id=51&name=chunked.bin HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        );
+        let (status, _, _) = http_exchange(addr, &chunked, &[]);
+        assert_eq!(status, 411);
+
+        // Larger than tiny_http's 32 KiB chunking threshold, so this covers
+        // both the streaming upload and a Content-Length download.
+        let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        let (status, _, body) = http_call(
+            addr,
+            "POST",
+            "/projects/1/attachments?id=52&name=data.bin",
+            Some(token),
+            "application/octet-stream",
+            &payload,
+        );
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(created["sizeBytes"], payload.len());
+
+        let (status, headers, body) =
+            http_call(addr, "GET", "/attachments/52/content", Some(token), "", &[]);
+        assert_eq!(status, 200);
+        assert_eq!(body, payload);
+        let expected_len = payload.len().to_string();
+        let content_length = headers
+            .iter()
+            .find(|(name, _)| name == "content-length")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(
+            content_length,
+            Some(expected_len.as_str()),
+            "download declares its size instead of chunking"
+        );
+
+        server.unblock();
+        let _ = thread.join();
     }
 
     #[test]

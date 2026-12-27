@@ -69,7 +69,9 @@ export async function loadAll(config: ApiConfig): Promise<DemoData> {
   const perProject = await Promise.all(projects.map(async (p) => {
     const [tasks, notes, repos, attachments, credentials, timesheetRows] = await Promise.all([
       request<Task[]>(config, `/projects/${p.id}/tasks`),
-      request<Note[]>(config, `/projects/${p.id}/notes`),
+      // Metadata only: reading every note body from object storage is slow.
+      // Each body is fetched on demand with getNote (see store hydration).
+      request<Note[]>(config, `/projects/${p.id}/notes?bodies=false`),
       request<Repo[]>(config, `/projects/${p.id}/repos`),
       request<Attachment[]>(config, `/projects/${p.id}/attachments`),
       request<CredentialMeta[]>(config, `/projects/${p.id}/credentials`),
@@ -83,7 +85,7 @@ export async function loadAll(config: ApiConfig): Promise<DemoData> {
   return {
     projects,
     tasks: merge('tasks'),
-    notes: merge('notes'),
+    notes: merge('notes').map((note) => ({ ...note, body: '', bodyLoaded: false })),
     repos: merge('repos'),
     attachments: merge('attachments'),
     credentials: merge('credentials'),
@@ -113,7 +115,14 @@ export function deleteTask(config: ApiConfig, id: string): Promise<unknown> {
 }
 
 export function pushNote(config: ApiConfig, note: Note): Promise<unknown> {
-  return request(config, '/notes', json(note))
+  // bodyLoaded is a local hydration flag, not part of the wire contract.
+  const { bodyLoaded: _bodyLoaded, ...wire } = note
+  return request(config, '/notes', json(wire))
+}
+
+/** One note including its markdown body (object storage read on the server). */
+export function getNote(config: ApiConfig, id: string): Promise<Note> {
+  return request<Note>(config, `/notes/${id}`)
 }
 
 export function patchNote(config: ApiConfig, id: string, body: { title?: string; kind?: Note['kind']; body?: string }): Promise<unknown> {

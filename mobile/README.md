@@ -35,10 +35,15 @@ descriptions, search. "Reset demo data" in Settings restores the sample.
 Settings → Server connection. The server is `crates/server` (`cargo run -p
 devspace-server`), which exposes the same MySQL 8 database and object storage
 the desktop app uses — see "Running the server" below. Connecting fetches
-the whole workspace cache, then pushes local changes best-effort; failures
-surface in Settings (`syncError`). There is no offline queue or conflict
-resolution yet — last write wins, same as two desktop machines editing one
-note.
+workspace metadata first (notes come without bodies, so it is fast), then
+hydrates note bodies a few at a time in the background; opening a note whose
+body is not loaded yet fetches just that note and shows "Loading note…" until
+it arrives. Note search matches every title immediately and bodies as they
+finish loading. Local changes are pushed best-effort; failures surface in
+Settings (`syncError`). The workspace cache is written to MMKV shortly after
+changes settle (debounced), not on every state update. There is no offline
+queue or conflict resolution yet — last write wins, same as two desktop
+machines editing one note.
 
 ## Running the server
 
@@ -80,7 +85,7 @@ client ids as decimal strings within the safe-integer range. Errors are
 | `GET /projects?includeArchived=true` | project list |
 | `POST /projects`, `PATCH /projects/:id` | create / archive / rename etc. |
 | `GET /projects/:id/tasks` · `POST /tasks` · `PATCH /tasks/:id` · `DELETE /tasks/:id` | task tree (delete cascades to subtasks and removes their note/attachment objects) |
-| `GET /projects/:id/notes` · `POST /notes` · `PATCH /notes/:id` | notes incl. `body` (markdown, stored in object storage) |
+| `GET /projects/:id/notes?bodies=false` · `GET /notes/:id` · `POST /notes` · `PATCH /notes/:id` | note metadata (no bodies) · one note incl. `body` (markdown, stored in object storage) · create · edit |
 | `GET /projects/:id/repos` | repos (name + desktop path, display only) |
 | `GET /projects/:id/attachments` | file metadata (name, size, task) |
 | `GET /projects/:id/credentials` | **metadata only** — never secret values |
@@ -124,7 +129,7 @@ desktop app and are labelled as such in the UI. The mobile `Repos` and
 ```
 src/
   App.tsx        root stack + custom tab bar (Projects/Focus/Search/Vault/Settings)
-  store.tsx      local-first store (MMKV-persisted, demo seed, API cache)
+  store.tsx      local-first store (MMKV-persisted with debounced writes, demo seed, API cache, note-body hydration)
   api.ts         sync API client (contract above)
   domain.ts      types + rules mirrored from crates/core (tags, risky files, trees)
   theme.ts       GlassTheme tokens (dark first, light, reduced transparency)

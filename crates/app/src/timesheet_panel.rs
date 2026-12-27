@@ -11,7 +11,9 @@
 use crate::theme::TypeScale;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use devspace_api::TimesheetMonth;
 use devspace_core::{
     clipboard_html, clipboard_text, date_from_unix, fmt_hours, fmt_range, group_commits,
     merge_rows, month_bounds, month_from_unix, month_label, shift_month, total_hours, Estimate,
@@ -35,6 +37,18 @@ pub type CloseHandler = Box<dyn Fn(&mut Window, &mut App)>;
 const MAX_HOURS: f64 = 999.0;
 /// Step of the − / + buttons next to a task's hours.
 const HOURS_STEP: f64 = 0.5;
+/// Wait this long after the last edit before saving the month, so typing
+/// does not send a full-month PUT per keystroke.
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// One month as handed to a background save; edits keep changing the live
+/// tables while the snapshot is in flight.
+#[derive(Clone)]
+struct SaveSnapshot {
+    month: String,
+    remarks: String,
+    tables: Vec<(ProjectId, Vec<TimesheetRow>)>,
+}
 
 /// What the single inline editor is editing.
 #[derive(Clone, PartialEq, Eq)]
@@ -131,6 +145,9 @@ pub struct TimesheetPanel {
     theme: GlassTheme,
     /// `YYYY-MM` being shown.
     month: String,
+    /// Month the in-memory tables and remarks belong to (differs from
+    /// `month` while a newly chosen month is still loading).
+    data_month: String,
     settings: TimesheetSettings,
     settings_store: Entity<SettingsStore>,
     /// Every project with a linked repo; the chips at the top toggle them.
@@ -142,6 +159,23 @@ pub struct TimesheetPanel {
     syncing: bool,
     /// Bumped when the month changes so a late git result is dropped.
     sync_epoch: u64,
+    /// Bumped on every refresh so a late load result is dropped.
+    load_epoch: u64,
+    /// True while a background refresh load is running.
+    loading: bool,
+    /// A sync was asked for while the load was still running; run it when
+    /// the load lands.
+    sync_when_loaded: bool,
+    /// Bumped on every edit so only the newest debounce timer saves.
+    save_epoch: u64,
+    /// True while a background save request is running (at most one).
+    save_in_flight: bool,
+    /// Month of the snapshot currently being saved, if any.
+    saving_month: Option<String>,
+    /// Latest snapshot waiting for the running save to finish.
+    pending_save: Option<SaveSnapshot>,
+    /// The in-memory month has edits not yet handed to a save.
+    dirty: bool,
     /// Result of the last action: (message, is_error).
     notice: Option<(String, bool)>,
     editor: Option<Editor>,
@@ -161,10 +195,12 @@ impl TimesheetPanel {
         theme: GlassTheme,
     ) -> Self {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        let month = month_from_unix(now_unix());
         Self {
             state,
             theme,
-            month: month_from_unix(now_unix()),
+            data_month: month.clone(),
+            month,
             settings: TimesheetSettings::default(),
             settings_store,
             all_projects: Vec::new(),
@@ -173,6 +209,14 @@ impl TimesheetPanel {
             remarks: String::new(),
             syncing: false,
             sync_epoch: 0,
+            load_epoch: 0,
+            loading: false,
+            sync_when_loaded: false,
+            save_epoch: 0,
+            save_in_flight: false,
+            saving_month: None,
+            pending_save: None,
+            dirty: false,
             notice: None,
             editor: None,
             settings_form: None,
@@ -186,10 +230,9 @@ impl TimesheetPanel {
         self.notice = Some((message.into(), is_error));
     }
 
-    /// Reads the projects that have a repo and keeps the ones the user has
-    /// not switched off for the timesheet.
-    fn load_projects(&mut self, cx: &mut Context<Self>) {
-        self.all_projects = self.state.read(cx).timesheet_projects();
+    /// Applies the user's ordering and exclusions to the already loaded
+    /// project list (no I/O).
+    fn reorder_projects(&mut self, cx: &mut Context<Self>) {
         let settings = self.settings_store.read(cx).get();
         let order = &settings.timesheet_order;
         // Stable sort: projects the user never arranged keep sidebar order, after the arranged ones.
@@ -223,7 +266,7 @@ impl TimesheetPanel {
         self.settings_store.update(cx, |store, cx| {
             store.update(cx, |s| s.timesheet_order = ids)
         });
-        self.load_projects(cx);
+        self.reorder_projects(cx);
         cx.notify();
     }
 
@@ -239,24 +282,108 @@ impl TimesheetPanel {
                 }
             });
         });
-        self.refresh(cx);
-        self.sync(cx);
+        self.refresh_inner(true, cx);
     }
 
-    /// Reloads settings, projects and the month from the database. A month
+    /// Reloads settings, projects and the month off the UI thread. A month
     /// that was never saved is filled from git right away.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_inner(false, cx);
+    }
+
+    fn refresh_inner(&mut self, sync_after: bool, cx: &mut Context<Self>) {
         self.editor = None;
-        let (settings, month) = {
-            let state = self.state.read(cx);
-            (
-                state.timesheet_settings(),
-                state.load_timesheet_month(&self.month),
-            )
-        };
+        // Hand off any unsaved edits of the month being shown before reloading.
+        let had_unsaved = self.data_month == self.month
+            && (self.dirty
+                || self.saving_month.as_deref() == Some(self.month.as_str())
+                || self
+                    .pending_save
+                    .as_ref()
+                    .is_some_and(|pending| pending.month == self.month));
+        self.flush_save(cx);
+        self.load_epoch += 1;
+        self.loading = true;
+        self.sync_when_loaded = sync_after;
+        let epoch = self.load_epoch;
+        let month = self.month.clone();
+        let api = self.state.read(cx).api_client();
+        let project_rows: Vec<(ProjectId, String)> = self
+            .state
+            .read(cx)
+            .projects
+            .iter()
+            .map(|p| (p.id, p.name.clone()))
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let (settings, loaded, all_projects) = cx
+                .background_executor()
+                .spawn(async move {
+                    let settings = api.timesheet_settings().unwrap_or_default();
+                    let loaded = api.load_timesheet_month(&month).map_err(|e| e.message);
+                    let all_projects = std::thread::scope(|scope| {
+                        let handles: Vec<_> = project_rows
+                            .into_iter()
+                            .map(|(id, name)| {
+                                let api = api.clone();
+                                (id, name, scope.spawn(move || api.list_repos(id)))
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|(id, name, handle)| TimesheetProject {
+                                id,
+                                name,
+                                repos: handle.join().ok().and_then(|r| r.ok()).unwrap_or_default(),
+                            })
+                            .filter(|p| !p.repos.is_empty())
+                            .collect::<Vec<_>>()
+                    });
+                    (settings, loaded, all_projects)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.load_epoch != epoch {
+                    return;
+                }
+                this.apply_loaded(settings, loaded, all_projects, sync_after, had_unsaved, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_loaded(
+        &mut self,
+        settings: TimesheetSettings,
+        loaded: Result<TimesheetMonth, String>,
+        all_projects: Vec<TimesheetProject>,
+        sync_after: bool,
+        had_unsaved: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.settings = settings;
-        self.load_projects(cx);
-        match month {
+        self.all_projects = all_projects;
+        self.reorder_projects(cx);
+        self.loading = false;
+        let want_sync = sync_after || self.sync_when_loaded;
+        self.sync_when_loaded = false;
+        if had_unsaved {
+            // The in-memory month is newer than what the server returned (its
+            // save was just queued); keep it instead of overwriting the edits.
+            let unsaved = match &loaded {
+                Ok(month) => !month.saved,
+                Err(message) => {
+                    self.set_notice(format!("Could not load the month: {message}"), true);
+                    false
+                }
+            };
+            if want_sync || unsaved {
+                self.sync(cx);
+            }
+            return;
+        }
+        match loaded {
             Ok(month) => {
                 let shown = &self.projects;
                 self.tables = month
@@ -265,23 +392,26 @@ impl TimesheetPanel {
                     .filter(|(id, _)| shown.iter().any(|p| p.id == *id))
                     .collect();
                 self.remarks = month.remarks;
-                if !month.saved {
+                self.data_month = self.month.clone();
+                if want_sync || !month.saved {
                     self.sync(cx);
                 }
             }
             Err(message) => {
                 self.tables.clear();
                 self.remarks.clear();
+                self.data_month = self.month.clone();
                 self.set_notice(format!("Could not load the month: {message}"), true);
             }
         }
-        cx.notify();
     }
 
     fn change_month(&mut self, delta: i32, cx: &mut Context<Self>) {
         let Some(month) = shift_month(&self.month, delta) else {
             return;
         };
+        // Save the month being left before switching to the new one.
+        self.flush_save(cx);
         self.month = month;
         self.sync_epoch += 1;
         self.syncing = false;
@@ -289,15 +419,89 @@ impl TimesheetPanel {
         self.refresh(cx);
     }
 
-    /// Saves the whole month; called after every edit (the data is small).
+    /// Called after every edit: the in-memory tables/remarks are already up
+    /// to date, and one save of the whole month runs after a short idle.
     fn persist(&mut self, cx: &mut Context<Self>) {
-        let result =
-            self.state
-                .read(cx)
-                .save_timesheet_month(&self.month, &self.remarks, &self.tables);
-        if let Err(message) = result {
-            self.set_notice(format!("Could not save: {message}"), true);
+        self.save_epoch += 1;
+        self.dirty = true;
+        let epoch = self.save_epoch;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.save_epoch != epoch {
+                    return;
+                }
+                this.kick_save(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn snapshot(&self) -> SaveSnapshot {
+        SaveSnapshot {
+            month: self.month.clone(),
+            remarks: self.remarks.clone(),
+            tables: self.tables.clone(),
         }
+    }
+
+    /// Hands the latest snapshot to the save queue: starts it now or keeps it
+    /// to run as soon as the running save finishes (so saves stay ordered).
+    fn enqueue_save(&mut self, snapshot: SaveSnapshot, cx: &mut Context<Self>) {
+        if self.save_in_flight {
+            self.pending_save = Some(snapshot);
+        } else {
+            self.start_save(snapshot, cx);
+        }
+    }
+
+    fn kick_save(&mut self, cx: &mut Context<Self>) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let snapshot = self.snapshot();
+        self.enqueue_save(snapshot, cx);
+    }
+
+    /// Sends pending edits right away (after any running save) so changing
+    /// month, reopening the panel or leaving it does not lose them.
+    fn flush_save(&mut self, cx: &mut Context<Self>) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        // Invalidate any debounce timer still waiting for an older edit.
+        self.save_epoch += 1;
+        let snapshot = self.snapshot();
+        self.enqueue_save(snapshot, cx);
+    }
+
+    fn start_save(&mut self, snapshot: SaveSnapshot, cx: &mut Context<Self>) {
+        self.save_in_flight = true;
+        self.saving_month = Some(snapshot.month.clone());
+        let api = self.state.read(cx).api_client();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    api.save_timesheet_month(&snapshot.month, &snapshot.remarks, &snapshot.tables)
+                        .map_err(|e| e.message)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.save_in_flight = false;
+                this.saving_month = None;
+                if let Err(message) = result {
+                    this.set_notice(format!("Could not save: {message}"), true);
+                }
+                if let Some(next) = this.pending_save.take() {
+                    this.start_save(next, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ---- git sync ----
@@ -306,6 +510,11 @@ impl TimesheetPanel {
     /// then merges them into the tables, keeping typed hours, edited titles
     /// and manual rows.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            // Wait for the refresh load so settings and projects are ready.
+            self.sync_when_loaded = true;
+            return;
+        }
         if self.syncing {
             return;
         }
@@ -313,8 +522,9 @@ impl TimesheetPanel {
             self.set_notice("Not a valid month", true);
             return;
         };
-        self.settings = self.state.read(cx).timesheet_settings();
-        self.load_projects(cx);
+        // A refresh load that started before this sync is now stale.
+        self.load_epoch += 1;
+        self.reorder_projects(cx);
         self.syncing = true;
         self.notice = None;
         let epoch = self.sync_epoch;
@@ -1241,6 +1451,7 @@ impl Render for TimesheetPanel {
                 Some(
                     back_button(&theme, "ts-back")
                         .on_click(cx.listener(|this, _, window, cx| {
+                            this.flush_save(cx);
                             if let Some(close) = &this.on_close {
                                 close(window, cx);
                             }

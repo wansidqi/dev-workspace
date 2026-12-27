@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Text, View } from 'nitro-ui-renderer'
 import { useStore } from '../store'
 import { useTheme } from '../theme'
@@ -7,8 +7,8 @@ import { MarkdownPreview } from '../markdown'
 import type { RootNavigation } from '../nav'
 import type { Id, TaskPriority, TaskStatus } from '../domain'
 import {
-  TASK_PRIORITIES, TASK_STATUSES, commitStatusLabel, formatDue, isOverdue, parseDateInput,
-  priorityLabel, statusLabel, toDateInput,
+  TASK_PRIORITIES, TASK_STATUSES, commitStatusLabel, formatDue, isNoteBodyLoaded, isOverdue,
+  parseDateInput, priorityLabel, statusLabel, toDateInput,
 } from '../domain'
 
 export function TaskDetailScreen({ navigation, route }: {
@@ -29,8 +29,32 @@ export function TaskDetailScreen({ navigation, route }: {
   const [draftTags, setDraftTags] = useState('')
   const [formError, setFormError] = useState<string | null>(null)
   const [newSubtaskTitle, setNewSubtaskTitle] = useState('')
+  const [descriptionError, setDescriptionError] = useState<string | null>(null)
+  const [descriptionAttempt, setDescriptionAttempt] = useState(0)
 
   const task = state.tasks.find((candidate) => candidate.id === route.params.taskId)
+  const descriptionNote = task !== undefined ? state.notes.find((n) => n.taskId === task.id) : undefined
+  const descriptionLoaded = descriptionNote === undefined || isNoteBodyLoaded(descriptionNote)
+  const descriptionNoteId = descriptionNote?.id
+
+  // The description is the task's oldest note; in connected mode its body is
+  // fetched on demand like any other note.
+  useEffect(() => {
+    if (descriptionNoteId === undefined || descriptionLoaded) {
+      setDescriptionError(null)
+      return
+    }
+    let cancelled = false
+    setDescriptionError(null)
+    actions.ensureNoteBody(descriptionNoteId).then(
+      () => { if (!cancelled) setDescriptionError(null) },
+      (e: unknown) => {
+        if (!cancelled) setDescriptionError(e instanceof Error ? e.message : 'Could not load the description.')
+      },
+    )
+    return () => { cancelled = true }
+  }, [descriptionNoteId, descriptionLoaded, descriptionAttempt, actions])
+
   if (task === undefined) {
     return (
       <Screen>
@@ -42,7 +66,6 @@ export function TaskDetailScreen({ navigation, route }: {
   const project = state.projects.find((p) => p.id === task.projectId)
   const parent = task.parentId !== null ? state.tasks.find((candidate) => candidate.id === task.parentId) : undefined
   const subtasks = state.tasks.filter((candidate) => candidate.parentId === task.id)
-  const descriptionNote = state.notes.find((n) => n.taskId === task.id)
   const links = state.commitLinks.filter((l) => l.taskId === task.id)
   const files = state.attachments.filter((a) => a.taskId === task.id)
   const overdue = isOverdue(task)
@@ -154,7 +177,20 @@ export function TaskDetailScreen({ navigation, route }: {
 
       <SectionTitle title="Description" action={<Chip title={descriptionNote !== undefined ? 'Edit' : 'Write'} onPress={openDescription} />} />
       <Card>
-        {descriptionNote === undefined || descriptionNote.body.trim() === '' ? (
+        {descriptionNote !== undefined && !descriptionLoaded ? (
+          <View layout={{ gap: 8 }}>
+            {descriptionError === null ? (
+              <Text fontSize={14} color={t.textMuted}>Loading description…</Text>
+            ) : (
+              <>
+                <Text fontSize={14} color={t.danger}>{descriptionError}</Text>
+                <View layout={{ flexDirection: 'row' }}>
+                  <Button title="Retry" variant="ghost" onPress={() => setDescriptionAttempt((n) => n + 1)} />
+                </View>
+              </>
+            )}
+          </View>
+        ) : descriptionNote === undefined || descriptionNote.body.trim() === '' ? (
           <Text fontSize={14} color={t.textMuted}>No description yet. Tap Write to add one.</Text>
         ) : (
           <MarkdownPreview body={descriptionNote.body} />

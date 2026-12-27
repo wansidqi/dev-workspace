@@ -34,8 +34,13 @@ impl AppState {
         let project = self.selected_project.ok_or("no project selected")?;
         let id = RunCommandId(new_id());
         let cmd = Self::build_run_command(id, project, name, command, cwd)?;
-        self.api.insert_run_command(&cmd).map_err(|e| e.message)?;
-        self.run_commands.push(cmd);
+        self.run_commands.push(cmd.clone());
+        // Persist off the UI thread; the row is already in memory.
+        self.background(move |api| {
+            if let Err(error) = api.insert_run_command(&cmd) {
+                tracing::warn!("could not save run command: {}", error.message);
+            }
+        });
         Ok(id)
     }
 
@@ -54,16 +59,23 @@ impl AppState {
             .position(|c| c.id == id)
             .ok_or("run command not found")?;
         let cmd = Self::build_run_command(id, project, name, command, cwd)?;
-        self.api.update_run_command(&cmd).map_err(|e| e.message)?;
-        self.run_commands[pos] = cmd;
+        self.run_commands[pos] = cmd.clone();
+        self.background(move |api| {
+            if let Err(error) = api.update_run_command(&cmd) {
+                tracing::warn!("could not update run command: {}", error.message);
+            }
+        });
         Ok(())
     }
 
     /// Deletes a run command of the selected project.
     pub fn delete_run_command(&mut self, id: RunCommandId) {
-        if self.api.delete_run_command(id).is_ok() {
-            self.run_commands.retain(|c| c.id != id);
-        }
+        self.run_commands.retain(|c| c.id != id);
+        self.background(move |api| {
+            if let Err(error) = api.delete_run_command(id) {
+                tracing::warn!("could not delete run command: {}", error.message);
+            }
+        });
     }
 
     /// Where a run command starts: its own working directory if set

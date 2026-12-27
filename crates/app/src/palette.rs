@@ -56,6 +56,15 @@ struct SearchResults {
 /// Most note-text rows fetched per search; the group shows fewer.
 const NOTE_TEXT_LIMIT: usize = 12;
 
+/// One debounced search waiting to run, or waiting for the in-flight search
+/// to finish so only one request is ever open at a time.
+struct SearchJob {
+    epoch: u64,
+    query: String,
+    api: Client,
+    repos: Vec<Repo>,
+}
+
 /// Runs the I/O half of a search. The server does the title and body search
 /// (scoped to the token's account) on a background task; git history is local.
 fn run_search(api: Client, repos: Vec<Repo>, query: String) -> SearchResults {
@@ -89,6 +98,12 @@ pub struct CommandPalette {
     highlight: usize,
     scroll: ScrollHandle,
     scroll_pending: bool,
+    /// True while a background search request is running; at most one at a
+    /// time (the server scans note bodies, so concurrent requests pile up).
+    search_in_flight: bool,
+    /// Newest query that arrived while a search was in flight; started as
+    /// soon as the running one finishes.
+    pending_search: Option<SearchJob>,
     // Last background results, kept so rows don't flicker between
     // keystrokes; they are re-ranked against the current query each time.
     task_items: Vec<Item>,
@@ -134,6 +149,8 @@ impl CommandPalette {
             highlight: 0,
             scroll: ScrollHandle::new(),
             scroll_pending: false,
+            search_in_flight: false,
+            pending_search: None,
             task_items: Vec::new(),
             note_items: Vec::new(),
             note_text_items: Vec::new(),
@@ -164,6 +181,12 @@ impl CommandPalette {
         } else {
             SEARCH_DEBOUNCE
         };
+        let job = SearchJob {
+            epoch,
+            query,
+            api,
+            repos,
+        };
         cx.spawn(async move |this, cx| {
             if !debounce.is_zero() {
                 cx.background_executor().timer(debounce).await;
@@ -173,16 +196,50 @@ impl CommandPalette {
                     return;
                 }
             }
+            let _ = this.update(cx, |this, cx| {
+                if this.epoch != epoch {
+                    return;
+                }
+                if this.search_in_flight {
+                    // Single-flight: newer queries wait for the running one
+                    // instead of starting another server scan.
+                    this.pending_search = Some(job);
+                } else {
+                    this.start_search(job, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Runs one search off the UI thread, then applies its results (if the
+    /// query is still current) and starts the newest queued query, if any.
+    fn start_search(&mut self, job: SearchJob, cx: &mut Context<Self>) {
+        self.search_in_flight = true;
+        let SearchJob {
+            epoch,
+            query,
+            api,
+            repos,
+        } = job;
+        cx.spawn(async move |this, cx| {
             let results = cx
                 .background_executor()
                 .spawn(async move { run_search(api, repos, query) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.epoch != epoch {
-                    return;
+                this.search_in_flight = false;
+                if this.epoch == epoch {
+                    this.apply(results);
+                    this.recompute(cx);
                 }
-                this.apply(results);
-                this.recompute(cx);
+                if let Some(next) = this.pending_search.take() {
+                    // If a newer keystroke is still debouncing, that timer
+                    // will start the search instead of this stale snapshot.
+                    if next.epoch == this.epoch {
+                        this.start_search(next, cx);
+                    }
+                }
             });
         })
         .detach();

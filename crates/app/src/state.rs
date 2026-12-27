@@ -7,8 +7,10 @@
 //! things (downloaded attachment cache, git repos, settings) stay on disk.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use devspace_api::Client;
@@ -54,10 +56,10 @@ impl Writer {
         Self { tx }
     }
 
-    fn enqueue(&self, job: WriteJob) {
+    fn enqueue(&self, job: WriteJob) -> bool {
         // If the writer thread is gone, the write is lost; the next reload
         // from the server shows the real state.
-        let _ = self.tx.send(job);
+        self.tx.send(job).is_ok()
     }
 
     /// Waits until every queued write has finished, so a following read sees
@@ -70,6 +72,30 @@ impl Writer {
         if self.tx.send(barrier).is_ok() {
             let _ = done_rx.recv();
         }
+    }
+}
+
+/// Shared state between the UI thread and the writer thread for coalescing
+/// note body saves. At most one job per note is queued or running: newer
+/// content replaces the pending one, and the job keeps draining until no
+/// newer content is left before it finishes (so a following `flush` sees the
+/// latest text on the server).
+#[derive(Clone, Default)]
+struct NoteWrites {
+    inner: Arc<Mutex<NoteWriteState>>,
+}
+
+#[derive(Default)]
+struct NoteWriteState {
+    /// Latest content and timestamp waiting to be sent, per note.
+    pending: HashMap<NoteId, (String, i64)>,
+    /// Notes that have a job in the writer queue (queued or running).
+    scheduled: HashSet<NoteId>,
+}
+
+impl NoteWrites {
+    fn lock(&self) -> MutexGuard<'_, NoteWriteState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -104,8 +130,18 @@ pub struct AppState {
     writer: Writer,
     paths: WorkspacePaths,
     /// Note bodies already fetched, so drawing a page does not call the API
-    /// again. Filled by `select_project` and cleared when it changes.
-    note_cache: RefCell<HashMap<NoteId, String>>,
+    /// again. Filled by `select_project`, background prefetch and writes;
+    /// cleared when the project changes. Shared with prefetch threads.
+    note_cache: Arc<Mutex<HashMap<NoteId, String>>>,
+    /// Bumped whenever the cache is cleared, so stale prefetch threads stop
+    /// and never fill it with a previous project's bodies.
+    note_prefetch_generation: Arc<AtomicU64>,
+    /// Coalesced background saves of note bodies. See [`NoteWrites`].
+    note_writes: NoteWrites,
+    /// Repos per project, so `all_project_repos` and the timesheet do not
+    /// refetch every project on every call. Updated by `select_project`,
+    /// `link_repo` and `unlink_repo`, and cleared on account switch.
+    repo_cache: RefCell<HashMap<ProjectId, Vec<Repo>>>,
     pub projects: Vec<Project>,
     pub selected_project: Option<ProjectId>,
     pub tasks: Vec<Task>,
@@ -193,7 +229,10 @@ impl AppState {
             api,
             writer,
             paths,
-            note_cache: RefCell::new(HashMap::new()),
+            note_cache: Arc::new(Mutex::new(HashMap::new())),
+            note_prefetch_generation: Arc::new(AtomicU64::new(0)),
+            note_writes: NoteWrites::default(),
+            repo_cache: RefCell::new(HashMap::new()),
             projects: Vec::new(),
             selected_project: None,
             tasks: Vec::new(),
@@ -219,9 +258,112 @@ impl AppState {
         self.api.clone()
     }
 
-    /// Queues a write to run off the UI thread, after earlier writes.
-    fn background(&self, job: impl FnOnce(&Client) + Send + 'static) {
-        self.writer.enqueue(Box::new(job));
+    /// Queues a write to run off the UI thread, after earlier writes. Returns
+    /// false if the writer thread is gone.
+    fn background(&self, job: impl FnOnce(&Client) + Send + 'static) -> bool {
+        self.writer.enqueue(Box::new(job))
+    }
+
+    fn lock_note_cache(&self) -> MutexGuard<'_, HashMap<NoteId, String>> {
+        self.note_cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Empties the note body cache and invalidates any running prefetch, atomically
+    /// with respect to prefetch inserts (which check the generation under the
+    /// cache lock). Returns the new generation.
+    fn reset_note_cache(&self) -> u64 {
+        let mut cache = self.lock_note_cache();
+        let generation = self
+            .note_prefetch_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        cache.clear();
+        generation
+    }
+
+    /// Warms the note body cache for `notes` on background threads after
+    /// `select_project`, up to four at a time, stopping as soon as a newer
+    /// `reset_note_cache` bumps the generation. Existing cache entries are
+    /// never overwritten.
+    fn start_note_prefetch(&self, notes: &[Note], expected: u64) {
+        if notes.is_empty() {
+            return;
+        }
+        let ids: Vec<NoteId> = notes.iter().map(|n| n.id).collect();
+        let workers = ids.len().min(4);
+        let api = self.api.clone();
+        let cache = Arc::clone(&self.note_cache);
+        let generation = Arc::clone(&self.note_prefetch_generation);
+        let spawned = std::thread::Builder::new()
+            .name("devspace-note-prefetch".into())
+            .spawn(move || {
+                let queue = Mutex::new(ids);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let api = &api;
+                        let cache = &cache;
+                        let generation = &generation;
+                        let queue = &queue;
+                        scope.spawn(move || loop {
+                            if generation.load(Ordering::SeqCst) != expected {
+                                return;
+                            }
+                            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                            let Some(id) = next else {
+                                return;
+                            };
+                            if generation.load(Ordering::SeqCst) != expected {
+                                return;
+                            }
+                            let Ok(fetched) = api.get_note(id) else {
+                                continue;
+                            };
+                            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if generation.load(Ordering::SeqCst) != expected {
+                                return;
+                            }
+                            cache.entry(id).or_insert(fetched.body);
+                        });
+                    }
+                });
+            });
+        if spawned.is_err() {
+            tracing::warn!("could not start the note prefetch thread; bodies load on open");
+        }
+    }
+
+    /// Stores a note body in memory immediately and queues the server write
+    /// behind the coalescing queue: at most one job per note is pending or
+    /// running, and it always sends the latest content.
+    fn queue_note_save(&self, id: NoteId, content: &str, updated_at: i64) {
+        let scheduled = {
+            let mut writes = self.note_writes.lock();
+            writes.pending.insert(id, (content.to_owned(), updated_at));
+            writes.scheduled.insert(id)
+        };
+        if !scheduled {
+            // A job for this note is already queued or running; it picks up
+            // the newer content before it finishes.
+            return;
+        }
+        let writes = self.note_writes.clone();
+        let queued = self.background(move |api| loop {
+            let next = {
+                let mut state = writes.lock();
+                match state.pending.remove(&id) {
+                    Some(next) => next,
+                    None => {
+                        state.scheduled.remove(&id);
+                        return;
+                    }
+                }
+            };
+            let (content, updated_at) = next;
+            let _ = api.write_note_body(id, &content, updated_at);
+        });
+        if !queued {
+            self.note_writes.lock().scheduled.remove(&id);
+        }
     }
 
     /// On-disk layout (settings and the download cache).
@@ -260,12 +402,14 @@ impl AppState {
     fn switch_user(&mut self, user: Option<User>) {
         self.current_user = user;
         self.vault_pin = None;
-        self.note_cache.borrow_mut().clear();
+        self.reset_note_cache();
+        self.note_writes.lock().pending.clear();
         self.projects.clear();
         self.selected_project = None;
         self.tasks.clear();
         self.notes.clear();
         self.repos.clear();
+        self.repo_cache.borrow_mut().clear();
         self.project_folder_path = None;
         self.recent_commits.clear();
         self.unreadable_repos.clear();
@@ -286,6 +430,10 @@ impl AppState {
 
     pub fn reload_projects(&mut self) {
         self.projects = self.api.list_projects(false).unwrap_or_default();
+        let projects = &self.projects;
+        self.repo_cache
+            .borrow_mut()
+            .retain(|id, _| projects.iter().any(|p| p.id == *id));
     }
 
     pub fn create_project(&mut self, name: &str) {
@@ -304,9 +452,10 @@ impl AppState {
         self.writer.flush();
         self.selected_project = Some(id);
         // Another machine may have changed a note since it was fetched.
-        self.note_cache.borrow_mut().clear();
+        let generation = self.reset_note_cache();
         // The independent lists are fetched concurrently: one server round
-        // trip instead of nine. Note bodies are fetched lazily when opened.
+        // trip instead of nine. Note bodies are fetched in the background
+        // after the metadata arrives, so opening one is instant.
         let api = self.api.clone();
         let (
             tasks,
@@ -343,6 +492,7 @@ impl AppState {
         self.tasks = tasks;
         self.notes = notes;
         self.repos = repos;
+        self.repo_cache.borrow_mut().insert(id, self.repos.clone());
         self.project_folder_path = folder;
         self.commit_links = commit_links;
         self.issue_links = issue_links;
@@ -350,36 +500,64 @@ impl AppState {
         self.run_commands = run_commands;
         self.credentials = credentials;
         self.reload_recent_commits();
+        self.start_note_prefetch(&self.notes, generation);
     }
 
-    /// Every active project's linked repos, in sidebar order, each tagged
-    /// with its project. Read straight from the API (concurrently, one round
-    /// trip), so it does not depend on (or change) the selected project; the
-    /// global repo overview uses it.
-    pub fn all_project_repos(&self) -> Vec<(ProjectId, String, Repo)> {
-        let api = self.api.clone();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = self
-                .projects
+    /// Makes sure every project in `self.projects` has its repos in
+    /// `repo_cache`, fetching only missing ones concurrently (one round trip
+    /// for all of them). Failed fetches stay uncached so a later call retries.
+    fn fill_repo_cache(&self) {
+        let missing: Vec<ProjectId> = {
+            let cache = self.repo_cache.borrow();
+            self.projects
                 .iter()
-                .map(|p| {
+                .map(|p| p.id)
+                .filter(|id| !cache.contains_key(id))
+                .collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        let api = self.api.clone();
+        let fetched: Vec<(ProjectId, Option<Vec<Repo>>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = missing
+                .into_iter()
+                .map(|id| {
                     let api = api.clone();
-                    (p, scope.spawn(move || api.list_repos(p.id)))
+                    (id, scope.spawn(move || api.list_repos(id)))
                 })
                 .collect();
             handles
                 .into_iter()
-                .flat_map(|(p, handle)| {
-                    handle
-                        .join()
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(move |repo| (p.id, p.name.clone(), repo))
-                })
+                .map(|(id, handle)| (id, joined(handle)))
                 .collect()
-        })
+        });
+        let mut cache = self.repo_cache.borrow_mut();
+        for (id, repos) in fetched {
+            if let Some(repos) = repos {
+                cache.insert(id, repos);
+            }
+        }
+    }
+
+    /// Every active project's linked repos, in sidebar order, each tagged
+    /// with its project. Projects already in `repo_cache` are served from
+    /// memory; missing ones are fetched concurrently in one round trip. It
+    /// does not depend on (or change) the selected project; the global repo
+    /// overview uses it.
+    pub fn all_project_repos(&self) -> Vec<(ProjectId, String, Repo)> {
+        self.fill_repo_cache();
+        let cache = self.repo_cache.borrow();
+        let mut out = Vec::new();
+        for project in &self.projects {
+            let Some(repos) = cache.get(&project.id) else {
+                continue;
+            };
+            for repo in repos {
+                out.push((project.id, project.name.clone(), repo.clone()));
+            }
+        }
+        out
     }
 
     fn reload_commit_links(&mut self) {
@@ -636,6 +814,17 @@ impl AppState {
     pub fn unlink_repo(&mut self, id: RepoId) {
         if self.api.delete_repo(id).is_ok() {
             self.repos.retain(|r| r.id != id);
+            {
+                let mut cache = self.repo_cache.borrow_mut();
+                for repos in cache.values_mut() {
+                    repos.retain(|r| r.id != id);
+                }
+            }
+            if let Some(project) = self.selected_project {
+                self.repo_cache
+                    .borrow_mut()
+                    .insert(project, self.repos.clone());
+            }
             self.reload_recent_commits();
             self.reload_commit_links();
             self.reload_issue_links();
@@ -675,9 +864,7 @@ impl AppState {
             Note::new(NoteId(new_id()), project_id, kind, title, "pending", now()).ok()?;
         note.task_id = task;
         let saved = self.api.create_note(&note, "").ok()?;
-        self.note_cache
-            .borrow_mut()
-            .insert(saved.note.id, saved.body);
+        self.lock_note_cache().insert(saved.note.id, saved.body);
         // Newest first, matching how `select_project` orders them.
         self.notes.insert(0, saved.note.clone());
         Some(saved.note.id)
@@ -716,33 +903,35 @@ impl AppState {
 
     pub fn delete_note(&mut self, id: NoteId) {
         if self.api.delete_note(id).is_ok() {
-            self.note_cache.borrow_mut().remove(&id);
+            self.lock_note_cache().remove(&id);
+            self.note_writes.lock().pending.remove(&id);
             self.notes.retain(|n| n.id != id);
         }
     }
 
     pub fn read_note_content(&self, id: NoteId) -> Option<String> {
-        if let Some(content) = self.note_cache.borrow().get(&id) {
-            return Some(content.clone());
+        let cached = self.lock_note_cache().get(&id).cloned();
+        if let Some(content) = cached {
+            return Some(content);
         }
         let _ = self.notes.iter().find(|n| n.id == id)?;
         let fetched = self.api.get_note(id).ok()?;
-        self.note_cache
-            .borrow_mut()
-            .insert(id, fetched.body.clone());
+        self.lock_note_cache()
+            .entry(id)
+            .or_insert_with(|| fetched.body.clone());
         Some(fetched.body)
     }
 
     pub fn write_note_content(&mut self, id: NoteId, content: &str) {
-        if !self.store_note_content(id, content) {
+        let Some(pos) = self.notes.iter().position(|n| n.id == id) else {
             return;
-        }
+        };
+        let updated_at = now();
+        self.notes[pos].updated_at = updated_at;
+        self.lock_note_cache().insert(id, content.to_owned());
+        self.queue_note_save(id, content, updated_at);
         // The body note of a linked task is the issue body: send it.
-        let owner = self
-            .notes
-            .iter()
-            .find(|n| n.id == id)
-            .and_then(|n| n.task_id);
+        let owner = self.notes[pos].task_id;
         if let Some(task) = owner {
             if self.body_note(task) == Some(id) {
                 self.mark_dirty(task, |d| d.body = true);
@@ -763,7 +952,9 @@ impl AppState {
         };
         self.notes[pos].updated_at = saved.note.updated_at;
         self.notes[pos].file_path = saved.note.file_path.clone();
-        self.note_cache.borrow_mut().insert(id, content.to_owned());
+        self.lock_note_cache().insert(id, content.to_owned());
+        // A queued local save of this note would be older than this write.
+        self.note_writes.lock().pending.remove(&id);
         true
     }
 
@@ -952,7 +1143,7 @@ impl AppState {
                 self.remove_cached_copy(attachment);
             }
             // Reload rather than patching in memory.
-            self.note_cache.borrow_mut().clear();
+            self.reset_note_cache();
             if let Some(project) = self.selected_project {
                 self.tasks = self.api.list_tasks(project).unwrap_or_default();
                 self.notes = self.api.list_notes_meta(project).unwrap_or_default();
@@ -1263,6 +1454,54 @@ mod tests {
 
         state.delete_note(todo);
         assert!(state.notes.iter().all(|n| n.id != todo));
+    }
+
+    #[test]
+    fn rapid_note_writes_persist_only_the_latest_content() {
+        let server = TestServer::new();
+        let (mut state, _a, _b) = setup(&server);
+        let note = state.create_note_for(None, "draft").unwrap();
+        for i in 0..40 {
+            state.write_note_content(note, &format!("version {i}"));
+        }
+        assert_eq!(
+            state.read_note_content(note).as_deref(),
+            Some("version 39"),
+            "memory updates immediately"
+        );
+        let project = state.selected_project.unwrap();
+        state.select_project(project);
+        assert_eq!(
+            state.read_note_content(note).as_deref(),
+            Some("version 39"),
+            "queued saves are flushed before the reload"
+        );
+        assert_eq!(
+            server.client.get_note(note).unwrap().body,
+            "version 39",
+            "server has the latest body"
+        );
+    }
+
+    #[test]
+    fn repo_lookups_are_cached_and_follow_link_and_unlink() {
+        let server = TestServer::new();
+        let (mut state, _a, _b) = setup(&server);
+        assert!(state.all_project_repos().is_empty());
+        state.link_repo("/tmp/one", "one");
+        let project = state.selected_project.unwrap();
+        let repos = state.all_project_repos();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].0, project);
+        assert_eq!(repos[0].2.name, "one");
+        let timesheet = state.timesheet_projects();
+        assert_eq!(timesheet.len(), 1);
+        assert_eq!(timesheet[0].repos[0].name, "one");
+
+        let id = state.repos[0].id;
+        state.unlink_repo(id);
+        assert!(state.all_project_repos().is_empty());
+        assert!(state.timesheet_projects().is_empty());
     }
 
     #[test]

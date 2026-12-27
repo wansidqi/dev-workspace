@@ -65,6 +65,13 @@ function kv(): KeyValue {
 const DATA_KEY = 'workspace.v1'
 const SETTINGS_KEY = 'settings.v1'
 
+// Workspace writes are JSON.stringify + MMKV, so coalesce bursts of state
+// changes (including note-body hydration) into one write after a short quiet
+// period instead of serializing the whole workspace on every keystroke.
+const PERSIST_DEBOUNCE_MS = 450
+// Small concurrency for the post-connect note-body hydration pass.
+const HYDRATION_CONCURRENCY = 3
+
 function loadInitial(): WorkspaceState {
   const defaults: Settings = {
     baseUrl: '',
@@ -108,6 +115,9 @@ export interface StoreActions {
 
   createNote(projectId: Id, taskId: Id | null, title: string, kind: Note['kind']): Note
   updateNote(id: Id, changes: { title?: string; kind?: Note['kind']; body?: string }): void
+  /** Make sure a note's body has been fetched (connected mode only). Resolves
+   * once the body is in the store; rejects with a user-facing message. */
+  ensureNoteBody(id: Id): Promise<void>
 
   createCredentialMeta(projectId: Id, label: string, kind: CredentialMeta['kind'], username: string, host: string): CredentialMeta
   revealCredential(id: Id, pin: string): Promise<string>
@@ -130,16 +140,42 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<WorkspaceState>(loadInitial)
   const stateRef = useRef(state)
   stateRef.current = state
+  const persistTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Each connect/disconnect/reset starts a new hydration generation; results
+  // from an older generation are discarded.
+  const hydrationGen = useRef(0)
+  // In-flight body requests keyed by note id, so the background pass and an
+  // open NoteScreen share one fetch instead of racing.
+  const hydrationInFlight = useRef<Map<Id, Promise<void>>>(new Map())
 
-  // Persist data + settings (never the token) whenever they change.
-  useEffect(() => {
-    const { settings, syncError: _s, syncing: _y, ...data } = state
+  const persistNow = useCallback((s: WorkspaceState) => {
+    const { settings, syncError: _s, syncing: _y, ...data } = s
     try {
       kv().set(DATA_KEY, JSON.stringify(data))
       const { token: _t, connected: _c, ...persisted } = settings
       kv().set(SETTINGS_KEY, JSON.stringify(persisted))
     } catch { /* storage unavailable: the session still works in-memory */ }
-  }, [state])
+  }, [])
+
+  // Persist data + settings (never the token) shortly after the last change.
+  useEffect(() => {
+    if (persistTimer.current !== null) clearTimeout(persistTimer.current)
+    persistTimer.current = setTimeout(() => {
+      persistTimer.current = null
+      persistNow(stateRef.current)
+    }, PERSIST_DEBOUNCE_MS)
+    return () => {
+      if (persistTimer.current !== null) {
+        clearTimeout(persistTimer.current)
+        persistTimer.current = null
+      }
+    }
+  }, [state, persistNow])
+
+  // Flush a pending write when the provider unmounts.
+  useEffect(() => () => {
+    persistNow(stateRef.current)
+  }, [persistNow])
 
   const mutate = useCallback((fn: (s: WorkspaceState) => Partial<WorkspaceState>) => {
     setState((prev) => ({ ...prev, ...fn(prev) }))
@@ -158,16 +194,82 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     token: stateRef.current.settings.token,
   }), [])
 
+  const invalidateHydration = useCallback((): number => {
+    hydrationGen.current += 1
+    hydrationInFlight.current = new Map()
+    return hydrationGen.current
+  }, [])
+
+  // Fetch one note body for hydration generation `gen`. `cfg` is passed in so
+  // the post-connect pass does not depend on the new settings having rendered
+  // into stateRef yet.
+  const fetchNoteBody = useCallback((id: Id, gen: number, cfg: api.ApiConfig): Promise<void> => {
+    const pending = hydrationInFlight.current.get(id)
+    if (pending !== undefined) return pending
+    if (gen !== hydrationGen.current) return Promise.resolve()
+    let promise: Promise<void>
+    const run = async () => {
+      const fetched = await api.getNote(cfg, id)
+      if (gen !== hydrationGen.current) return
+      setState((prev) => {
+        const target = prev.notes.find((n) => n.id === id)
+        // Deleted meanwhile, or already loaded/edited locally: never clobber
+        // a body the user changed while this request was in flight.
+        if (target === undefined || target.bodyLoaded !== false) return prev
+        return {
+          ...prev,
+          notes: prev.notes.map((n) => (n.id === id
+            ? { ...n, body: fetched.body, objectKey: fetched.objectKey ?? n.objectKey, bodyLoaded: true }
+            : n)),
+        }
+      })
+    }
+    promise = run()
+    hydrationInFlight.current.set(id, promise)
+    const clear = () => {
+      if (hydrationInFlight.current.get(id) === promise) hydrationInFlight.current.delete(id)
+    }
+    promise.then(clear, clear)
+    return promise
+  }, [])
+
+  // Background pass after connect: hydrates note bodies a few at a time so
+  // full-text note search fills in, stopping on disconnect/reset/reconnect.
+  const hydrateNotesInBackground = useCallback(async (ids: Id[], gen: number, cfg: api.ApiConfig) => {
+    let next = 0
+    const worker = async () => {
+      while (next < ids.length) {
+        if (gen !== hydrationGen.current) return
+        const id = ids[next]
+        next += 1
+        try {
+          await fetchNoteBody(id, gen, cfg)
+        } catch {
+          // Leave bodyLoaded false: opening the note retries, and the next
+          // connect runs the pass again.
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(HYDRATION_CONCURRENCY, ids.length) }, () => worker()))
+  }, [fetchNoteBody])
+
   const actions = useMemo<StoreActions>(() => ({
     setThemeMode: (mode) => mutate((s) => ({ settings: { ...s.settings, themeMode: mode } })),
     setReduceTransparency: (value) => mutate((s) => ({ settings: { ...s.settings, reduceTransparency: value } })),
-    setBaseUrl: (url) => mutate((s) => ({ settings: { ...s.settings, baseUrl: url, connected: false } })),
-    setToken: (token) => mutate((s) => ({ settings: { ...s.settings, token } })),
+    setBaseUrl: (url) => {
+      invalidateHydration()
+      mutate((s) => ({ syncing: false, settings: { ...s.settings, baseUrl: url, connected: false } }))
+    },
+    setToken: (token) => {
+      invalidateHydration()
+      mutate((s) => ({ syncing: false, settings: { ...s.settings, token } }))
+    },
 
     connect: async (overrides) => {
       // Settings passes fresh field values: setState has not landed yet when
       // this runs, so reading stateRef here would use the previous URL/token.
       const cfg = overrides ?? config()
+      const gen = invalidateHydration()
       mutate((s) => ({
         syncing: true,
         syncError: null,
@@ -177,18 +279,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }))
       try {
         const data = await api.loadAll(cfg)
-        mutate(() => ({ ...data, syncing: false, settings: { ...stateRef.current.settings, connected: true } }))
+        if (gen !== hydrationGen.current) return
+        mutate((s) => ({
+          ...data,
+          syncing: false,
+          settings: { ...s.settings, baseUrl: cfg.baseUrl, token: cfg.token, connected: true },
+        }))
+        // loadAll returns note metadata only (bodies are empty, bodyLoaded
+        // false). Fill the bodies in the background; NoteScreen fetches on
+        // demand from the same in-flight map.
+        const pendingIds = data.notes.filter((n) => n.bodyLoaded === false).map((n) => n.id)
+        void hydrateNotesInBackground(pendingIds, gen, cfg)
       } catch (e) {
+        if (gen !== hydrationGen.current) return
         mutate(() => ({
           syncing: false,
           syncError: e instanceof Error ? e.message : 'Could not connect to the server.',
         }))
       }
     },
-    disconnect: () => mutate((s) => ({ settings: { ...s.settings, connected: false, token: null } })),
+    disconnect: () => {
+      invalidateHydration()
+      mutate((s) => ({ syncing: false, settings: { ...s.settings, connected: false, token: null } }))
+    },
     resetDemoData: () => {
+      invalidateHydration()
       kv().remove(DATA_KEY)
-      mutate(() => ({ ...seedDemoData(), settings: { ...stateRef.current.settings, connected: false }, syncError: null }))
+      mutate((s) => ({
+        ...seedDemoData(),
+        syncing: false,
+        settings: { ...s.settings, connected: false },
+        syncError: null,
+      }))
     },
 
     createProject: (name, description) => {
@@ -217,7 +339,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // the task page always has somewhere to write.
       const note: Note = {
         id: newId(), projectId, taskId: task.id, kind: 'note', title: task.title,
-        body: '', objectKey: null, updatedAt: now,
+        body: '', objectKey: null, updatedAt: now, bodyLoaded: true,
       }
       mutate((s) => ({ tasks: [...s.tasks, task], notes: [...s.notes, note] }))
       // Both are pushed: the server has no implicit description note on
@@ -260,7 +382,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     createNote: (projectId, taskId, title, kind) => {
       const note: Note = {
         id: newId(), projectId, taskId, kind, title: title.trim(),
-        body: '', objectKey: null, updatedAt: nowSeconds(),
+        body: '', objectKey: null, updatedAt: nowSeconds(), bodyLoaded: true,
       }
       mutate((s) => ({ notes: [...s.notes, note] }))
       push('create note', (c) => api.pushNote(c, note))
@@ -268,9 +390,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     },
     updateNote: (id, changes) => {
       mutate((s) => ({
-        notes: s.notes.map((n) => (n.id === id ? { ...n, ...changes, updatedAt: nowSeconds() } : n)),
+        notes: s.notes.map((n) => (n.id === id ? { ...n, ...changes, updatedAt: nowSeconds(), bodyLoaded: true } : n)),
       }))
       push('update note', (c) => api.patchNote(c, id, changes))
+    },
+    ensureNoteBody: async (id) => {
+      const note = stateRef.current.notes.find((n) => n.id === id)
+      if (note === undefined || note.bodyLoaded !== false) return
+      const gen = hydrationGen.current
+      const pending = hydrationInFlight.current.get(id)
+      if (pending !== undefined) return pending
+      const { settings } = stateRef.current
+      if (!settings.connected || settings.baseUrl === '') {
+        throw new Error('Note text has not been downloaded yet. Connect to the server in Settings to load it.')
+      }
+      await fetchNoteBody(id, gen, { baseUrl: settings.baseUrl, token: settings.token })
     },
 
     createCredentialMeta: (projectId, label, kind, username, host) => {
@@ -288,7 +422,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const { value } = await api.revealCredential(config(), id, pin)
       return value
     },
-  }), [config, mutate, push])
+  }), [config, fetchNoteBody, hydrateNotesInBackground, invalidateHydration, mutate, push])
 
   const value = useMemo(() => ({ state, actions }), [state, actions])
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>
