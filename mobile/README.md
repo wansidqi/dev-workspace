@@ -31,10 +31,15 @@ on a seeded workspace stored on-device in MMKV (`src/demo.ts`, `src/store.tsx`).
 Everything works offline: create projects/tasks/notes, cycle statuses, edit
 descriptions, search. "Reset demo data" in Settings restores the sample.
 
-**Connected mode.** Set the server base URL and the access token in
-Settings → Server connection. The server is `crates/server` (`cargo run -p
-devspace-server`), which exposes the same MySQL 8 database and object storage
-the desktop app uses — see "Running the server" below. Connecting fetches
+**Connected mode.** Enter the server base URL in Settings → Server & sign-in
+and tap **Sign in with Google**: Google's device flow is brokered by the
+server (a short code is shown and `google.com/device` opens; once approved the
+server returns a per-device session token stored in MMKV so the phone stays
+signed in until Sign out, which revokes it). The server is `crates/server`
+(`cargo run -p devspace-server`), which exposes the same MySQL 8 database and
+object storage the desktop app uses — see "Running the server" below.
+A static fallback token can still be pasted in Settings if the server has
+`api_token` configured. Connecting fetches
 workspace metadata first (notes come without bodies, so it is fast), then
 hydrates note bodies a few at a time in the background; opening a note whose
 body is not loaded yet fetches just that note and shows "Loading note…" until
@@ -62,26 +67,43 @@ directory:
 - `api_url` — address the apps use to reach the server; defaults to
   `http://127.0.0.1:<port of api_bind>`. Set it when the phone reaches the
   server at a LAN IP or through a proxy.
-- `api_user` — email or Google subject id of the account the token acts as.
-- `api_token` — the static bearer token clients send. Set it in `.env` (or
-  `storage.txt`), or store it in the OS keychain (service `devspace`, account
-  `api_token`). Every request is scoped to that account's `user_id`.
+- `google_client_id` / `google_client_secret` — the **Desktop app** Google
+  OAuth client used for desktop sign-in (also `GOOGLE_CLIENT_ID` /
+  `GOOGLE_CLIENT_SECRET` in `.env` or the keychain).
+- `google_device_client_id` / `google_device_client_secret` — a Google OAuth
+  client of type **TVs and Limited Input devices** used for the phone's device
+  sign-in (also `GOOGLE_DEVICE_CLIENT_ID` / `GOOGLE_DEVICE_CLIENT_SECRET`).
+  Create it in Google Cloud Console → Credentials; no redirect URI is needed.
+- Optional static fallback: `api_user` (email or Google subject id) and
+  `api_token` (also keychain account `api_token`). Only used when both are
+  set; scripts and headless clients can send it as a bearer token.
+
+Sign-in endpoints (public): `POST /auth/google/desktop` (code + PKCE verifier
+from the desktop loopback flow), `POST /auth/google/device/start`,
+`POST /auth/google/device/poll`. Each successful sign-in creates a row in the
+`sessions` table (migration 4; only the SHA-256 hash of the token is stored)
+and returns the bearer token once. `POST /auth/signout` (authenticated)
+revokes the calling session. The server caches token → account in memory so
+auth adds no database round trip per request; the cache is rebuilt lazily
+after a restart.
 
 The server runs migrations on start, logs only method/path/status (never
-headers, tokens, PINs or secret values), and requires `Authorization: Bearer
-<token>` on every route except `GET /health`.
+headers, tokens, PINs, sign-in codes or secret values), and requires
+`Authorization: Bearer <token>` on every route except `GET /health` and the
+sign-in routes.
 
 ## Sync API (implemented in `crates/server`)
 
-Base URL from Settings. JSON bodies. `Authorization: Bearer <token>` on every
-route except `/health`. **All ids are strings** (desktop ids are MySQL
-`BIGINT`s; JSON numbers lose precision past 2^53); the mobile app generates
-client ids as decimal strings within the safe-integer range. Errors are
-`{"error": "..."}`.
+Base URL from Settings. JSON bodies. `Authorization: Bearer <session token>`
+on every route except the public ones. **All ids are strings** (desktop ids
+are MySQL `BIGINT`s; JSON numbers lose precision past 2^53); the mobile app
+generates client ids as decimal strings within the safe-integer range. Errors
+are `{"error": "..."}`.
 
 | Endpoint | Used for |
 | --- | --- |
 | `GET /health` | connection check (no auth) |
+| `POST /auth/google/device/start`, `POST /auth/google/device/poll`, `POST /auth/signout` | Google device sign-in and sign-out (no auth for the first two) |
 | `GET /projects?includeArchived=true` | project list |
 | `POST /projects`, `PATCH /projects/:id` | create / archive / rename etc. |
 | `GET /projects/:id/tasks` · `POST /tasks` · `PATCH /tasks/:id` · `DELETE /tasks/:id` | task tree (delete cascades to subtasks and removes their note/attachment objects) |
@@ -108,11 +130,14 @@ no commas, unique ignoring case, first spelling kept).
   value is shown for 30 s, then hidden; it is never copied to a store or
   clipboard by this app. Credentials added from the phone are metadata-only
   placeholders until a secret is set on desktop.
-- The API token is **session-only** (memory): cleared on disconnect/relaunch.
-  Use a revocable, long random token over HTTPS or a trusted LAN. (MMKV
-  itself is unencrypted; it holds the workspace cache and settings, never
-  secrets — a future version should move the token into a secure-storage
-  Nitro module.)
+- The bearer token is this device's **revocable Google sign-in session**,
+  stored in MMKV so the phone stays signed in until **Sign out** (which
+  revokes it on the server). The server keeps only its SHA-256 hash. Never
+  sign in with a Google password in the app, and treat the phone as holding a
+  session credential: anyone with the unlocked device can act as the account
+  until Sign out. MMKV is unencrypted; a future version can move the token to
+  a secure-storage Nitro module. Use HTTPS or a trusted LAN for the server
+  connection.
 - Attachments with risky extensions (the `core::is_launch_risky` list) are
   badged and never auto-opened.
 - Credential *setting* stays on desktop, where the PIN-derived vault key is.

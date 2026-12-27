@@ -49,9 +49,10 @@ fn lookup(text: &str, key: &str) -> Option<String> {
         .rfind(|v| !v.is_empty())
 }
 
-/// Settings of the HTTP API server (`devspace-server`): where it listens,
-/// which account its token acts as, and the token itself. Read from the same
-/// `storage.txt` / `.env` / keychain files as the storage settings.
+/// Settings of the HTTP API server (`devspace-server`), the desktop app and
+/// the mobile app: where the server listens, the URL clients use, and the
+/// optional static fallback token. Read from the same `storage.txt` / `.env` /
+/// keychain files as the storage settings.
 pub struct HttpConfig {
     /// Socket address to listen on. Defaults to `127.0.0.1:8787`; use
     /// `0.0.0.0:8787` to accept connections from the local network.
@@ -60,22 +61,101 @@ pub struct HttpConfig {
     /// server. Defaults to `http://127.0.0.1:<port of bind>`; set `api_url`
     /// when clients reach the server at another address (a LAN IP, a proxy).
     pub url: String,
-    /// Email or Google subject id of the account the token acts as.
-    pub user: String,
-    /// Static bearer token clients send as `Authorization: Bearer <token>`.
-    pub token: Zeroizing<String>,
+    /// Email or Google subject id of the account the static `api_token` acts
+    /// as. Optional: normal sign-in is Google sign-in with per-device
+    /// sessions; a static token is only a fallback for scripts/headless use.
+    pub user: Option<String>,
+    /// Optional static bearer token (`Authorization: Bearer <token>`). Only
+    /// used when both it and `api_user` are configured.
+    pub token: Option<Zeroizing<String>>,
+}
+
+/// Reads `storage.txt` and `.env` from `root` (`.env` may be missing).
+fn read_config_files(root: &Path) -> Result<(String, Zeroizing<String>), StorageError> {
+    let text = std::fs::read_to_string(root.join(SETTINGS_FILE))?;
+    let env = Zeroizing::new(match std::fs::read_to_string(root.join(ENV_FILE)) {
+        Ok(env) => env,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    });
+    Ok((text, env))
+}
+
+/// Names of a Google OAuth client: the id/secret keys in `.env` and
+/// `storage.txt` (also the OS keychain accounts) and the optional process
+/// environment variables.
+struct GoogleClientKeys {
+    id: &'static str,
+    secret: &'static str,
+    env_id: &'static str,
+    env_secret: &'static str,
+}
+
+const GOOGLE_DESKTOP_KEYS: GoogleClientKeys = GoogleClientKeys {
+    id: "google_client_id",
+    secret: "google_client_secret",
+    env_id: "GOOGLE_CLIENT_ID",
+    env_secret: "GOOGLE_CLIENT_SECRET",
+};
+
+const GOOGLE_DEVICE_KEYS: GoogleClientKeys = GoogleClientKeys {
+    id: "google_device_client_id",
+    secret: "google_device_client_secret",
+    env_id: "GOOGLE_DEVICE_CLIENT_ID",
+    env_secret: "GOOGLE_DEVICE_CLIENT_SECRET",
+};
+
+/// Reads a Google OAuth client (id + secret): `.env` first, then the process
+/// environment, then `storage.txt`, then the OS keychain accounts named after
+/// the keys.
+fn read_google_client(env: &str, text: &str, keys: &GoogleClientKeys) -> Option<GoogleCredentials> {
+    let id = lookup(env, keys.id)
+        .or_else(|| {
+            std::env::var(keys.env_id)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| lookup(text, keys.id))
+        .or_else(|| optional_secret(keys.id).map(|s| s.as_str().to_owned()))?;
+    let secret = lookup(env, keys.secret)
+        .or_else(|| {
+            std::env::var(keys.env_secret)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| lookup(text, keys.secret))
+        .map(Zeroizing::new)
+        .or_else(|| optional_secret(keys.secret))?;
+    Some(GoogleCredentials {
+        client_id: id,
+        client_secret: secret,
+    })
+}
+
+/// The Google OAuth client used for browser (desktop) sign-in:
+/// `google_client_id` / `google_client_secret` in `.env`, `storage.txt`, the
+/// environment (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`) or the keychain.
+pub fn load_google_credentials(root: &Path) -> Option<GoogleCredentials> {
+    let (text, env) = read_config_files(root).ok()?;
+    read_google_client(&env, &text, &GOOGLE_DESKTOP_KEYS)
+}
+
+/// The Google OAuth client of type "TVs and Limited Input devices" used for
+/// the mobile device flow: `google_device_client_id` /
+/// `google_device_client_secret` in `.env`, `storage.txt`, the environment
+/// (`GOOGLE_DEVICE_CLIENT_ID` / `GOOGLE_DEVICE_CLIENT_SECRET`) or keychain
+/// accounts of the same names.
+pub fn load_device_google_credentials(root: &Path) -> Option<GoogleCredentials> {
+    let (text, env) = read_config_files(root).ok()?;
+    read_google_client(&env, &text, &GOOGLE_DEVICE_KEYS)
 }
 
 impl HttpConfig {
-    /// Reads the server settings from `root`. Missing keys fail with a
-    /// message naming them; a token is never included in an error.
+    /// Reads the server/client settings from `root`. `api_user` and
+    /// `api_token` are optional (Google sign-in is the normal path); a static
+    /// token without a user is an error. A token never appears in an error.
     pub fn load(root: &Path) -> Result<Self, StorageError> {
-        let text = std::fs::read_to_string(root.join(SETTINGS_FILE))?;
-        let env = Zeroizing::new(match std::fs::read_to_string(root.join(ENV_FILE)) {
-            Ok(env) => env,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.into()),
-        });
+        let (text, env) = read_config_files(root)?;
         let bind = lookup(&env, "api_bind")
             .or_else(|| lookup(&text, "api_bind"))
             .unwrap_or_else(|| "127.0.0.1:8787".to_owned());
@@ -85,25 +165,19 @@ impl HttpConfig {
                 let port = bind.rsplit(':').next().unwrap_or("8787");
                 format!("http://127.0.0.1:{port}")
             });
-        let user = lookup(&env, "api_user")
-            .or_else(|| lookup(&text, "api_user"))
-            .ok_or_else(|| {
-                failure(
-                    "storage.txt has no `api_user`: set it to the email or Google subject id \
-                     of the account the API token acts as",
-                )
-            })?;
+        let user = lookup(&env, "api_user").or_else(|| lookup(&text, "api_user"));
         let token = lookup(&env, "api_token")
             .or_else(|| lookup(&text, "api_token"))
             .filter(|v| !v.trim().is_empty())
             .map(Zeroizing::new)
-            .or_else(|| optional_secret("api_token"))
-            .ok_or_else(|| {
-                failure(
-                    "no `api_token`: set it in .env or storage.txt, or store it in the OS \
-                     keychain (service devspace, account api_token)",
-                )
-            })?;
+            .or_else(|| optional_secret("api_token"));
+        if token.is_some() && user.is_none() {
+            return Err(failure(
+                "`api_token` is set but `api_user` is missing: add api_user (the email or \
+                 Google subject id the static token acts as), or remove api_token and use \
+                 Google sign-in",
+            ));
+        }
         Ok(Self {
             bind,
             url,
@@ -119,8 +193,10 @@ pub struct Storage {
     pub mysql: MysqlConfig,
     pub objects: Arc<dyn ObjectStore>,
     pub machine_id: String,
-    /// Google OAuth client used to sign in, when it has been configured.
+    /// Google OAuth desktop/browser client used for sign-in, when configured.
     pub google: Option<GoogleCredentials>,
+    /// Google OAuth device-flow client (mobile sign-in), when configured.
+    pub device_google: Option<GoogleCredentials>,
 }
 
 /// A Google OAuth desktop-app client: its public id and client secret.
@@ -250,24 +326,14 @@ impl Storage {
             store.ensure_bucket()?;
             Arc::new(store)
         };
-        let client_id = env_setting("google_client_id", "GOOGLE_CLIENT_ID").or_else(|| {
-            optional_secret("google_client_id").map(|secret| secret.as_str().to_owned())
-        });
-        let client_secret = env_setting("google_client_secret", "GOOGLE_CLIENT_SECRET")
-            .map(Zeroizing::new)
-            .or_else(|| optional_secret("google_client_secret"));
-        let google = match (client_id, client_secret) {
-            (Some(client_id), Some(client_secret)) => Some(GoogleCredentials {
-                client_id,
-                client_secret,
-            }),
-            _ => None,
-        };
+        let google = read_google_client(&env, &text, &GOOGLE_DESKTOP_KEYS);
+        let device_google = read_google_client(&env, &text, &GOOGLE_DEVICE_KEYS);
         Ok(Self {
             mysql,
             objects,
             machine_id: machine_id(root)?,
             google,
+            device_google,
         })
     }
 
@@ -452,6 +518,7 @@ pub fn scratch_storage() -> (Storage, i64, ScratchDatabase) {
         objects: Arc::new(crate::MemoryObjectStore::default()),
         machine_id: "test-machine".to_owned(),
         google: None,
+        device_google: None,
     };
     (storage, user.id, guard)
 }
@@ -523,8 +590,8 @@ mod tests {
         let cfg = HttpConfig::load(&dir).unwrap();
         assert_eq!(cfg.bind, "0.0.0.0:9999");
         assert_eq!(cfg.url, "http://127.0.0.1:9999", "derived from bind");
-        assert_eq!(cfg.user, "me@example.com");
-        assert_eq!(cfg.token.as_str(), "test-token");
+        assert_eq!(cfg.user.as_deref(), Some("me@example.com"));
+        assert_eq!(cfg.token.as_ref().map(|t| t.as_str()), Some("test-token"));
 
         std::fs::write(dir.join(".env"), "API_URL=https://devspace.example.com\n").unwrap();
         let cfg = HttpConfig::load(&dir).unwrap();
@@ -534,10 +601,22 @@ mod tests {
             "api_url wins over bind"
         );
 
+        // Google sign-in needs neither: no static token and no static user.
         std::fs::write(dir.join("storage.txt"), "mysql_host=127.0.0.1\n").unwrap();
+        let cfg = HttpConfig::load(&dir).unwrap();
+        assert!(cfg.user.is_none());
+        assert!(cfg.token.is_none());
+
+        // A static token without the account it acts as is a configuration
+        // error, and the token never appears in the message.
+        std::fs::write(
+            dir.join("storage.txt"),
+            "mysql_host=127.0.0.1\napi_token=test-token\n",
+        )
+        .unwrap();
         let err = HttpConfig::load(&dir)
             .err()
-            .expect("missing api_user must fail")
+            .expect("token needs a user")
             .to_string();
         assert!(err.contains("api_user"), "{err}");
         assert!(!err.contains("test-token"), "no token in errors");

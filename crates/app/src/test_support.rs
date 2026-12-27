@@ -43,7 +43,7 @@ impl TestServer {
         let client = Client::new(&format!("http://{addr}"), &token);
         let serving = Arc::clone(&server);
         let thread = std::thread::spawn(move || {
-            devspace_server::serve_on(serving, storage, user_id, Secret::new(token))
+            devspace_server::serve_on(serving, storage, Some((Secret::new(token), user_id)))
         });
         Self {
             client,

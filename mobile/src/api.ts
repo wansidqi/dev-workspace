@@ -3,13 +3,13 @@ import type {
 } from './domain'
 import type { DemoData } from './demo'
 
-// REST client for the DevSpace sync API.
+// REST client for the DevSpace server (`crates/server`, see README.md).
 //
-// There is no API server in the desktop repo today: the GPUI app talks to
-// MySQL + object storage directly. This client defines the contract a small
-// server must implement (see README.md "Sync API contract") so mobile can
-// sync with the same database. Until a base URL is configured in Settings,
-// the app runs on the seeded local store (demo.ts) and never calls this.
+// Sign-in is Google's device flow brokered by the server: start it, show the
+// user code, open the verification URL, poll until approved; the server then
+// returns a per-device session token used as the bearer for every request.
+// Until sign-in (or a base URL + token) is configured, the app runs on the
+// seeded local store (demo.ts) and never calls the server.
 //
 // Ids travel as strings (BIGINT precision). Writes are best-effort from the
 // UI's point of view: the local store is updated first, then the request is
@@ -62,6 +62,47 @@ const patch = (body: unknown): FetchInit => ({
 
 export async function ping(config: ApiConfig): Promise<void> {
   await request<unknown>(config, '/health')
+}
+
+// ---- Google sign-in (device flow, brokered by the server) ----
+
+export interface AuthUser {
+  id: string
+  email: string
+  name: string
+}
+
+export interface AuthSession {
+  token: string
+  user: AuthUser
+}
+
+export interface DeviceStart {
+  deviceCode: string
+  userCode: string
+  verificationUrl: string
+  interval: number
+  expiresIn: number
+}
+
+export type DevicePoll =
+  | { status: 'pending' }
+  | { status: 'slow_down'; interval?: number }
+  | { status: 'ok'; token: string; user: AuthUser }
+
+/** Starts a device sign-in. Public route: no token needed. */
+export async function deviceSignInStart(config: ApiConfig): Promise<DeviceStart> {
+  return request<DeviceStart>(config, '/auth/google/device/start', json({}))
+}
+
+/** One poll of a device sign-in. Public route: no token needed. */
+export async function deviceSignInPoll(config: ApiConfig, deviceCode: string): Promise<DevicePoll> {
+  return request<DevicePoll>(config, '/auth/google/device/poll', json({ deviceCode }))
+}
+
+/** Revokes this device's session on the server. */
+export async function signOut(config: ApiConfig): Promise<void> {
+  await request<unknown>(config, '/auth/signout', json({}))
 }
 
 export async function loadAll(config: ApiConfig): Promise<DemoData> {

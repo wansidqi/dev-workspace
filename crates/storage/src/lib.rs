@@ -21,6 +21,7 @@ mod repos;
 mod run_commands;
 mod search;
 mod search_content;
+mod sessions;
 mod sqlite_import;
 mod tasks;
 mod timesheet;
@@ -31,8 +32,9 @@ mod vault_record;
 pub use attachments::AttachmentRepo;
 pub use commit_links::CommitLinkRepo;
 pub use config::{
-    new_id, object_key, save_google_credentials, scratch_connection, scratch_storage,
-    GoogleCredentials, HttpConfig, ScratchDatabase, Storage,
+    load_device_google_credentials, load_google_credentials, new_id, object_key,
+    save_google_credentials, scratch_connection, scratch_storage, GoogleCredentials, HttpConfig,
+    ScratchDatabase, Storage,
 };
 pub use credentials::CredentialRepo;
 pub use db::{Connection, MysqlConfig};
@@ -50,6 +52,10 @@ pub use repos::RepoRepo;
 pub use run_commands::RunCommandRepo;
 pub use search::{escape_like, NoteHit, TaskHit};
 pub use search_content::NoteTextHit;
+pub use sessions::{
+    clear_session_token, hash_token, load_session_token, new_session_token, save_session_token,
+    Session, SessionRepo,
+};
 pub use sqlite_import::{import_sqlite, SqliteImportReport};
 pub use tasks::TaskRepo;
 pub use timesheet::TimesheetRepo;

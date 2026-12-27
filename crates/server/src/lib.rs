@@ -21,7 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use devspace_api::{
     parse_credential_kind, parse_kind, parse_link_status, parse_priority, parse_status,
-    AttachmentDto, CommitLinkDto, CredentialDto, IssueLinkDto, NoteDto, NoteHitDto, NoteTextHitDto,
+    AttachmentDto, AuthSessionDto, CommitLinkDto, CredentialDto, DesktopSignInDto, DevicePollDto,
+    DevicePollRequestDto, DeviceStartDto, IssueLinkDto, NoteDto, NoteHitDto, NoteTextHitDto,
     PinDto, ProjectDto, RepoDto, RevealDto, RunCommandDto, SearchDto, Secret, TaskDto, TaskHitDto,
     TimesheetMonthDto, TimesheetRowDto, TimesheetRowFullDto, TimesheetSettingsDto,
     TimesheetTableDto, UserDto,
@@ -32,9 +33,10 @@ use devspace_core::{
     RepoId, RunCommand, RunCommandId, Task, TaskId, TimesheetRow,
 };
 use devspace_storage::{
-    object_key, AttachmentRepo, CommitLinkRepo, Connection, CredentialRepo, IssueLinkRepo,
-    NoteRepo, ObjectStore, ProjectFolderRepo, ProjectRepo, RepoRepo, RunCommandRepo, Storage,
-    TaskRepo, TimesheetRepo, UserRepo, VaultRepo,
+    hash_token, new_session_token, object_key, AttachmentRepo, CommitLinkRepo, Connection,
+    CredentialRepo, GoogleCredentials, IssueLinkRepo, NoteRepo, ObjectStore, ProjectFolderRepo,
+    ProjectRepo, RepoRepo, RunCommandRepo, SessionRepo, Storage, TaskRepo, TimesheetRepo, UserRepo,
+    VaultRepo,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -248,16 +250,30 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
+/// The bearer token from `Authorization: Bearer <token>`, trimmed.
+fn bearer_token(req: &Request) -> Option<&str> {
+    let header = req.header("authorization")?;
+    let token = header.trim().strip_prefix("Bearer ")?.trim();
+    (!token.is_empty()).then_some(token)
+}
+
 /// True when the request carries `Authorization: Bearer <token>` with the
-/// configured API token.
+/// configured static API token.
 pub fn authorized(req: &Request, token: &str) -> bool {
-    let Some(header) = req.header("authorization") else {
-        return false;
-    };
-    let Some(provided) = header.trim().strip_prefix("Bearer ") else {
-        return false;
-    };
-    constant_time_eq(provided.trim().as_bytes(), token.as_bytes())
+    bearer_token(req)
+        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), token.as_bytes()))
+}
+
+/// Routes that work before signing in: health and the Google sign-in
+/// endpoints (a session token is what they hand out).
+fn is_public_route(req: &Request) -> bool {
+    matches!(
+        (req.method.as_str(), req.path.as_str()),
+        ("GET", "/health")
+            | ("POST", "/auth/google/desktop")
+            | ("POST", "/auth/google/device/start")
+            | ("POST", "/auth/google/device/poll")
+    )
 }
 
 /// How long a derived vault key stays cached in the server process after a
@@ -301,9 +317,59 @@ impl VaultCache {
     }
 }
 
+/// How often a cached session writes `last_used_at` back to the database.
+const SESSION_TOUCH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+struct CachedSession {
+    session_id: i64,
+    user_id: i64,
+    touched: Instant,
+}
+
+/// Active session lookups (token hash → session) kept in memory so bearer
+/// authentication does not add a database round trip to every request. The
+/// `sessions` table is the source of truth, so a restarted server rebuilds
+/// the cache lazily.
+#[derive(Default)]
+pub struct SessionCache {
+    sessions: std::sync::Mutex<std::collections::HashMap<String, CachedSession>>,
+}
+
+impl SessionCache {
+    /// `(session_id, user_id, touch_due)` for a cached session.
+    fn get(&self, token_hash: &str) -> Option<(i64, i64, bool)> {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = guard.get_mut(token_hash)?;
+        let due = cached.touched.elapsed() >= SESSION_TOUCH_INTERVAL;
+        if due {
+            cached.touched = Instant::now();
+        }
+        Some((cached.session_id, cached.user_id, due))
+    }
+
+    fn insert(&self, token_hash: &str, session_id: i64, user_id: i64) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            token_hash.to_owned(),
+            CachedSession {
+                session_id,
+                user_id,
+                touched: Instant::now(),
+            },
+        );
+    }
+
+    fn remove(&self, token_hash: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token_hash);
+    }
+}
+
 /// What a handler works with: the caller's user-scoped connection, the account
 /// id it is scoped to, the object store for note bodies and attachments, the
-/// vault cache and the clock (injectable for tests).
+/// caches, the Google OAuth clients (when configured) and the clock.
 pub struct Context<'a> {
     pub conn: &'a Connection,
     pub objects: &'a dyn ObjectStore,
@@ -311,6 +377,12 @@ pub struct Context<'a> {
     pub user_id: i64,
     /// `None` derives the vault key on every operation (tests).
     pub vault_cache: Option<&'a VaultCache>,
+    /// `None` keeps the session cache in memory only / unbounded (tests).
+    pub sessions: Option<&'a SessionCache>,
+    /// Desktop/browser Google OAuth client, when configured.
+    pub google: Option<&'a GoogleCredentials>,
+    /// Device-flow Google OAuth client (mobile sign-in), when configured.
+    pub device_google: Option<&'a GoogleCredentials>,
 }
 
 /// The whole request pipeline: public health check, bearer-token check, then
@@ -342,6 +414,9 @@ where
                 now,
                 user_id,
                 vault_cache: None,
+                sessions: None,
+                google: None,
+                device_google: None,
             },
         ),
         Err(e) => {
@@ -356,7 +431,12 @@ where
 pub fn handle(req: &Request, ctx: &Context) -> Response {
     let s: Vec<&str> = req.segments.iter().map(String::as_str).collect();
     match (req.method.as_str(), s.as_slice()) {
+        ("GET", ["health"]) => health(),
         ("GET", ["me"]) => me(ctx),
+        ("POST", ["auth", "google", "desktop"]) => auth_google_desktop(req, ctx),
+        ("POST", ["auth", "google", "device", "start"]) => auth_device_start(ctx),
+        ("POST", ["auth", "google", "device", "poll"]) => auth_device_poll(req, ctx),
+        ("POST", ["auth", "signout"]) => auth_sign_out(req, ctx),
         ("GET", ["projects"]) => list_projects(req, ctx),
         ("POST", ["projects"]) => create_project(req, ctx),
         ("PATCH", ["projects", id]) => patch_project(id, req, ctx),
@@ -1064,6 +1144,216 @@ fn me(ctx: &Context) -> Response {
             },
         ),
         Ok(None) => Response::error(404, "account not found"),
+        Err(e) => storage_error(e),
+    }
+}
+
+fn user_dto(user: &devspace_storage::User) -> UserDto {
+    UserDto {
+        id: user.id.to_string(),
+        google_sub: user.google_sub.clone(),
+        email: user.email.clone(),
+        name: user.name.clone(),
+    }
+}
+
+/// Creates a per-device session for `user` and returns its token (shown once)
+/// along with the account.
+fn issue_session(
+    conn: &Connection,
+    user: &devspace_storage::User,
+    label: &str,
+    now: i64,
+    cache: Option<&SessionCache>,
+) -> Result<AuthSessionDto, Response> {
+    let token = new_session_token();
+    let hash = hash_token(&token);
+    match SessionRepo::create(conn, user.id, &hash, label, now) {
+        Ok(session_id) => {
+            if let Some(cache) = cache {
+                cache.insert(&hash, session_id, user.id);
+            }
+            Ok(AuthSessionDto {
+                token,
+                user: user_dto(user),
+            })
+        }
+        Err(e) => Err(storage_error(e)),
+    }
+}
+
+fn google_failure(error: devspace_google::GoogleError) -> Response {
+    use devspace_google::GoogleError;
+    match error {
+        GoogleError::NotConfigured => {
+            Response::error(409, "Google sign-in is not configured on the server")
+        }
+        GoogleError::Denied => Response::error(403, "Google sign-in was cancelled"),
+        GoogleError::Unauthorized => {
+            Response::error(401, "Google didn't accept the sign-in; try again")
+        }
+        GoogleError::Cancelled => Response::error(504, "Google sign-in timed out; try again"),
+        GoogleError::StateMismatch => {
+            Response::error(400, "Google sign-in returned an unexpected response")
+        }
+        GoogleError::UnverifiedEmail => {
+            Response::error(403, "That Google account's email address is not verified")
+        }
+        GoogleError::Invalid(message) => Response::error(400, &message),
+        GoogleError::Api(message) => Response::error(502, &format!("Google answered: {message}")),
+        GoogleError::Network(message) => {
+            Response::error(502, &format!("Couldn't reach Google ({message})"))
+        }
+    }
+}
+
+fn google_config(creds: &GoogleCredentials) -> devspace_google::GoogleConfig {
+    devspace_google::GoogleConfig {
+        client_id: creds.client_id.clone(),
+        client_secret: creds.client_secret.clone(),
+    }
+}
+
+const DEVICE_NOT_CONFIGURED: &str = "Mobile Google sign-in is not configured on the server; \
+    add a Google OAuth client of type \"TVs and Limited Input devices\" as \
+    google_device_client_id and google_device_client_secret";
+
+/// Desktop browser sign-in: exchanges the loopback authorization code with
+/// Google and creates a session for this device.
+fn auth_google_desktop(req: &Request, ctx: &Context) -> Response {
+    let Some(creds) = ctx.google else {
+        return Response::error(
+            409,
+            "Google sign-in is not configured on the server; set google_client_id and \
+             google_client_secret",
+        );
+    };
+    let dto: DesktopSignInDto = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let auth = devspace_google::AuthCode {
+        code: dto.code,
+        code_verifier: dto.code_verifier,
+        redirect_uri: dto.redirect_uri,
+    };
+    let google_user = match devspace_google::finish(&google_config(creds), &auth) {
+        Ok(u) => u,
+        Err(e) => return google_failure(e),
+    };
+    let user = match UserRepo::find_or_create(
+        ctx.conn,
+        &google_user.sub,
+        &google_user.email,
+        &google_user.name,
+        ctx.now,
+    ) {
+        Ok(u) => u,
+        Err(e) => return storage_error(e),
+    };
+    match issue_session(ctx.conn, &user, "desktop", ctx.now, ctx.sessions) {
+        Ok(session) => Response::json(200, &session),
+        Err(r) => r,
+    }
+}
+
+/// Mobile device-flow sign-in: starts a Google device login.
+fn auth_device_start(ctx: &Context) -> Response {
+    let Some(creds) = ctx.device_google else {
+        return Response::error(409, DEVICE_NOT_CONFIGURED);
+    };
+    let login = match devspace_google::start_device(&google_config(creds)) {
+        Ok(l) => l,
+        Err(e) => return google_failure(e),
+    };
+    Response::json(
+        200,
+        &DeviceStartDto {
+            device_code: login.device_code.to_string(),
+            user_code: login.user_code,
+            verification_url: login.verification_url,
+            interval: login.interval,
+            expires_in: login.expires_in,
+        },
+    )
+}
+
+/// Mobile device-flow sign-in: one poll. Once the user approves in their
+/// browser this creates the device's session and returns its token.
+fn auth_device_poll(req: &Request, ctx: &Context) -> Response {
+    let Some(creds) = ctx.device_google else {
+        return Response::error(409, DEVICE_NOT_CONFIGURED);
+    };
+    let dto: DevicePollRequestDto = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match devspace_google::poll_device(&google_config(creds), &dto.device_code) {
+        Ok(devspace_google::DevicePoll::Pending) => Response::json(
+            200,
+            &DevicePollDto {
+                status: "pending".into(),
+                token: None,
+                user: None,
+                interval: None,
+            },
+        ),
+        Ok(devspace_google::DevicePoll::SlowDown) => Response::json(
+            200,
+            &DevicePollDto {
+                status: "slow_down".into(),
+                token: None,
+                user: None,
+                interval: Some(5),
+            },
+        ),
+        Ok(devspace_google::DevicePoll::Ready(google_user)) => {
+            let user = match UserRepo::find_or_create(
+                ctx.conn,
+                &google_user.sub,
+                &google_user.email,
+                &google_user.name,
+                ctx.now,
+            ) {
+                Ok(u) => u,
+                Err(e) => return storage_error(e),
+            };
+            match issue_session(ctx.conn, &user, "mobile", ctx.now, ctx.sessions) {
+                Ok(session) => Response::json(
+                    200,
+                    &DevicePollDto {
+                        status: "ok".into(),
+                        token: Some(session.token),
+                        user: Some(session.user),
+                        interval: None,
+                    },
+                ),
+                Err(r) => r,
+            }
+        }
+        Ok(devspace_google::DevicePoll::Denied) => {
+            Response::error(403, "Google sign-in was cancelled")
+        }
+        Ok(devspace_google::DevicePoll::Expired) => {
+            Response::error(410, "The sign-in code expired; start again")
+        }
+        Err(e) => google_failure(e),
+    }
+}
+
+/// Sign out on this device: revokes the session behind the request's bearer
+/// token. A static fallback token is not a session, so nothing is revoked.
+fn auth_sign_out(req: &Request, ctx: &Context) -> Response {
+    let ok = serde_json::json!({ "ok": true });
+    let Some(token) = bearer_token(req) else {
+        return Response::json(200, &ok);
+    };
+    let hash = hash_token(token);
+    if let Some(cache) = ctx.sessions {
+        cache.remove(&hash);
+    }
+    match SessionRepo::revoke_by_hash(ctx.conn, &hash, ctx.now) {
+        Ok(_) => Response::json(200, &ok),
         Err(e) => storage_error(e),
     }
 }
@@ -2070,20 +2360,28 @@ const MAX_POOLED_CONNECTIONS: usize = 16;
 
 struct Shared {
     storage: Storage,
-    user_id: i64,
-    token: Secret<String>,
+    /// Optional static fallback token and the account it acts as.
+    static_auth: Option<(Secret<String>, i64)>,
     /// Idle connections, ready for the next request. A panic while the lock
     /// is held cannot leave the list half-written, so poisoning is ignored.
     pool: std::sync::Mutex<Vec<Connection>>,
     vault: VaultCache,
+    sessions: SessionCache,
+}
+
+/// A request's authenticated identity.
+struct AuthUser {
+    user_id: i64,
 }
 
 impl Shared {
+    /// Opens or reuses a connection. The caller sets `set_user` for the
+    /// authenticated account before touching user-scoped data.
     fn checkout(&self) -> Result<Connection, devspace_storage::StorageError> {
         let pooled = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
         match pooled {
             Some(conn) => Ok(conn),
-            None => self.storage.connect_as(self.user_id),
+            None => self.storage.connect(),
         }
     }
 
@@ -2093,28 +2391,72 @@ impl Shared {
             pool.push(conn);
         }
     }
+
+    /// Resolves the request's bearer token: the optional static fallback token,
+    /// or a session token (cached in memory, falling back to the `sessions`
+    /// table). Returns `Ok(None)` when the request has no valid credentials.
+    fn authenticate(&self, req: &Request) -> Result<Option<AuthUser>, Response> {
+        let Some(token) = bearer_token(req) else {
+            return Ok(None);
+        };
+        if let Some((static_token, user_id)) = &self.static_auth {
+            if constant_time_eq(token.as_bytes(), static_token.as_bytes()) {
+                return Ok(Some(AuthUser { user_id: *user_id }));
+            }
+        }
+        let hash = hash_token(token);
+        if let Some((session_id, user_id, touch_due)) = self.sessions.get(&hash) {
+            if touch_due {
+                if let Ok(conn) = self.checkout() {
+                    let _ = SessionRepo::touch(&conn, session_id, system_now());
+                    self.checkin(conn);
+                }
+            }
+            return Ok(Some(AuthUser { user_id }));
+        }
+        let conn = self.checkout().map_err(|e| {
+            tracing::error!(error = %e, "database connection failed");
+            Response::error(500, "database connection failed")
+        })?;
+        let found = SessionRepo::find_active(&conn, &hash);
+        self.checkin(conn);
+        match found {
+            Ok(Some(session)) => {
+                self.sessions.insert(&hash, session.id, session.user_id);
+                Ok(Some(AuthUser {
+                    user_id: session.user_id,
+                }))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                tracing::error!(error = %e, "session lookup failed");
+                Err(Response::error(500, "storage error"))
+            }
+        }
+    }
 }
 
-/// Serves the API on an already-bound `tiny_http::Server` for the account
-/// `user_id`. Each request is handled on its own thread and reuses a pooled
-/// connection when one is idle. Never logs headers, bodies, tokens or PINs.
-/// Returns when the server stops (for tests, via `Server::unblock`); dropping
-/// the pooled connections closes them.
+/// Serves the API on an already-bound `tiny_http::Server`. `static_auth` is
+/// the optional static `api_token` fallback (token + account id); normal
+/// sign-in uses per-device sessions created by the Google sign-in endpoints.
+/// Each request runs on its own thread and reuses a pooled connection. Never
+/// logs headers, bodies, tokens, PINs or sign-in codes. Returns when the
+/// server stops (tests call `Server::unblock`); dropping the pooled
+/// connections closes them.
 pub fn serve_on(
     server: Arc<tiny_http::Server>,
     storage: Storage,
-    user_id: i64,
-    token: Secret<String>,
+    static_auth: Option<(Secret<String>, i64)>,
 ) {
     let shared = Arc::new(Shared {
         storage,
-        user_id,
-        token,
+        static_auth,
         pool: std::sync::Mutex::new(Vec::new()),
         vault: VaultCache::default(),
+        sessions: SessionCache::default(),
     });
     // Warm one connection so the first request does not pay the handshake.
-    if let Ok(conn) = shared.storage.connect_as(shared.user_id) {
+    if let Ok(conn) = shared.storage.connect() {
         shared.checkin(conn);
     }
     loop {
@@ -2148,26 +2490,36 @@ fn body_limit(req: &Request) -> usize {
     }
 }
 
+/// The handler context for one request; `user_id` is 0 for public routes.
+fn request_context<'a>(shared: &'a Shared, conn: &'a Connection, user_id: i64) -> Context<'a> {
+    Context {
+        conn,
+        objects: &*shared.storage.objects,
+        now: system_now(),
+        user_id,
+        vault_cache: Some(&shared.vault),
+        sessions: Some(&shared.sessions),
+        google: shared.storage.google.as_ref(),
+        device_google: shared.storage.device_google.as_ref(),
+    }
+}
+
 /// Streams an attachment upload from the HTTP connection straight into object
 /// storage instead of buffering up to 256 MiB in memory. The caller has
-/// already checked the bearer token and the declared length.
+/// already checked the bearer token, resolved `user_id` and checked the
+/// declared length.
 fn stream_attachment_upload(
     shared: &Shared,
     conn: &Connection,
     probe: &Request,
     request: &mut tiny_http::Request,
     len: usize,
+    user_id: i64,
 ) -> Response {
     let Some(project_id) = probe.segments.get(1) else {
         return Response::error(404, "not found");
     };
-    let ctx = Context {
-        conn,
-        objects: &*shared.storage.objects,
-        now: system_now(),
-        user_id: shared.user_id,
-        vault_cache: Some(&shared.vault),
-    };
+    let ctx = request_context(shared, conn, user_id);
     let attachment = match prepare_attachment_upload(project_id, probe, &ctx) {
         Ok(a) => a,
         Err(r) => return r,
@@ -2196,20 +2548,30 @@ fn serve_request(shared: &Shared, mut request: tiny_http::Request) {
         })
         .collect();
     let probe = Request::new(&method, &url, headers.clone(), Vec::new());
-    // The public health check and the bearer-token check run before any body
-    // is read and before a database connection or object operation.
-    let early = if probe.method == "GET" && probe.path == "/health" {
-        Some(health())
-    } else if !authorized(&probe, shared.token.as_str()) {
-        Some(Response::error(401, "missing or invalid bearer token"))
-    } else {
+    // Health and the sign-in endpoints are public; everything else needs a
+    // valid bearer token before any body is read or any work is done.
+    let public = is_public_route(&probe);
+    let auth = if public {
         None
+    } else {
+        match shared.authenticate(&probe) {
+            Ok(Some(auth)) => Some(auth),
+            Ok(None) => {
+                tracing::info!(method = %probe.method, path = %probe.path, status = 401, "request");
+                respond(
+                    request,
+                    Response::error(401, "missing or invalid bearer token"),
+                );
+                return;
+            }
+            Err(resp) => {
+                tracing::info!(method = %probe.method, path = %probe.path, status = resp.status, "request");
+                respond(request, resp);
+                return;
+            }
+        }
     };
-    if let Some(resp) = early {
-        tracing::info!(method = %probe.method, path = %probe.path, status = resp.status, "request");
-        respond(request, resp);
-        return;
-    }
+    let user_id = auth.as_ref().map(|a| a.user_id).unwrap_or(0);
     let limit = body_limit(&probe);
     let declared_length = request.body_length();
     if declared_length.is_some_and(|len| len > limit) {
@@ -2217,7 +2579,7 @@ fn serve_request(shared: &Shared, mut request: tiny_http::Request) {
         respond(request, Response::error(413, "request body too large"));
         return;
     }
-    if is_attachment_upload(&probe) {
+    if !public && is_attachment_upload(&probe) {
         let Some(len) = declared_length else {
             tracing::info!(method = %probe.method, path = %probe.path, status = 411, "request");
             respond(
@@ -2228,7 +2590,9 @@ fn serve_request(shared: &Shared, mut request: tiny_http::Request) {
         };
         let resp = match shared.checkout() {
             Ok(conn) => {
-                let resp = stream_attachment_upload(shared, &conn, &probe, &mut request, len);
+                conn.set_user(Some(user_id));
+                let resp =
+                    stream_attachment_upload(shared, &conn, &probe, &mut request, len, user_id);
                 shared.checkin(conn);
                 resp
             }
@@ -2254,16 +2618,8 @@ fn serve_request(shared: &Shared, mut request: tiny_http::Request) {
     let req = Request::new(&method, &url, headers, body);
     let resp = match shared.checkout() {
         Ok(conn) => {
-            let resp = handle(
-                &req,
-                &Context {
-                    conn: &conn,
-                    objects: &*shared.storage.objects,
-                    now: system_now(),
-                    user_id: shared.user_id,
-                    vault_cache: Some(&shared.vault),
-                },
-            );
+            conn.set_user(if public { None } else { Some(user_id) });
+            let resp = handle(&req, &request_context(shared, &conn, user_id));
             shared.checkin(conn);
             resp
         }
@@ -2323,6 +2679,9 @@ mod tests {
             now: 1_800_000_000,
             user_id,
             vault_cache: None,
+            sessions: None,
+            google: None,
+            device_google: None,
         }
     }
 
@@ -3076,7 +3435,11 @@ mod tests {
         let addr = server.server_addr().to_ip().unwrap();
         let serving = Arc::clone(&server);
         let thread = std::thread::spawn(move || {
-            serve_on(serving, storage, user_id, Secret::new(token.to_owned()));
+            serve_on(
+                serving,
+                storage,
+                Some((Secret::new(token.to_owned()), user_id)),
+            );
         });
 
         let (status, _, body) = http_call(
@@ -3143,6 +3506,90 @@ mod tests {
             content_length,
             Some(expected_len.as_str()),
             "download declares its size instead of chunking"
+        );
+
+        server.unblock();
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn session_tokens_authenticate_sign_out_and_public_routes() {
+        use std::io::{Read, Write};
+
+        fn http(
+            addr: std::net::SocketAddr,
+            method: &str,
+            path: &str,
+            token: Option<&str>,
+            body: &str,
+        ) -> (u16, String) {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let auth = token
+                .map(|t| format!("Authorization: Bearer {t}\r\n"))
+                .unwrap_or_default();
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{auth}\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut out = String::new();
+            stream.read_to_string(&mut out).unwrap();
+            let status = out
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let body = out.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+            (status, body)
+        }
+
+        let (storage, user_id, _db) = devspace_storage::scratch_storage();
+        let conn = storage.connect().unwrap();
+        conn.set_user(Some(user_id));
+        let token = devspace_storage::new_session_token();
+        SessionRepo::create(
+            &conn,
+            user_id,
+            &devspace_storage::hash_token(&token),
+            "test-device",
+            1,
+        )
+        .unwrap();
+        drop(conn);
+
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr().to_ip().unwrap();
+        let serving = Arc::clone(&server);
+        let thread = std::thread::spawn(move || serve_on(serving, storage, None));
+
+        let (status, body) = http(addr, "GET", "/me", Some(&token), "");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("test@example.com"), "{body}");
+        assert_eq!(http(addr, "GET", "/me", Some("wrong-token"), "").0, 401);
+        assert_eq!(http(addr, "GET", "/projects", None, "").0, 401, "no token");
+        // Public sign-in endpoints work without a session; device sign-in is
+        // not configured in the scratch storage.
+        let (health_status, health_body) = http(addr, "GET", "/health", None, "");
+        assert_eq!(health_status, 200, "{health_body:?}");
+        assert_eq!(
+            http(addr, "POST", "/auth/google/device/start", None, "{}").0,
+            409
+        );
+        assert_eq!(
+            http(addr, "POST", "/auth/google/desktop", None, "{}").0,
+            409
+        );
+
+        // Sign out revokes the session on this device only.
+        assert_eq!(
+            http(addr, "POST", "/auth/signout", Some(&token), "{}").0,
+            200
+        );
+        assert_eq!(
+            http(addr, "GET", "/me", Some(&token), "").0,
+            401,
+            "revoked session is refused"
         );
 
         server.unblock();

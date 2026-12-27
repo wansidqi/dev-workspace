@@ -215,6 +215,23 @@ const MIGRATIONS: &[(i64, &[&str])] = &[
         3,
         &[],
     ),
+    (
+        // Per-device sign-in sessions (Google sign-in). Only the SHA-256 hash
+        // of each bearer token is stored, never the token itself.
+        4,
+        &["CREATE TABLE IF NOT EXISTS sessions (
+        id           BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        user_id      BIGINT NOT NULL,
+        token_hash   CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        label        VARCHAR(100) NOT NULL DEFAULT '',
+        created_at   BIGINT NOT NULL,
+        last_used_at BIGINT NOT NULL,
+        revoked_at   BIGINT NULL,
+        UNIQUE KEY uq_sessions_token (token_hash),
+        KEY idx_sessions_user (user_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )"],
+    ),
 ];
 
 /// How long to wait for another machine that is migrating.

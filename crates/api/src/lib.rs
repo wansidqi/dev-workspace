@@ -8,6 +8,7 @@
 //! the caller's memory and is wiped when dropped (`Secret`).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use devspace_core::{
     Attachment, AttachmentId, CommitLink, CommitLinkId, CommitLinkStatus, CredentialId,
@@ -48,6 +49,33 @@ pub struct Account {
     pub google_sub: String,
     pub email: String,
     pub name: String,
+}
+
+/// A successful sign-in: the new device's session token (shown once; the
+/// caller stores it) and the account it belongs to.
+#[derive(Debug, Clone)]
+pub struct AuthSession {
+    pub token: Secret<String>,
+    pub account: Account,
+}
+
+/// A started mobile device-flow sign-in: show `user_code` and send the user
+/// to `verification_url`, then poll with [`Client::device_sign_in_poll`].
+#[derive(Debug, Clone)]
+pub struct DeviceStart {
+    pub device_code: Secret<String>,
+    pub user_code: String,
+    pub verification_url: String,
+    pub interval: u64,
+    pub expires_in: u64,
+}
+
+/// The result of one device-flow poll.
+#[derive(Debug, Clone)]
+pub enum DeviceSignIn {
+    Pending,
+    SlowDown,
+    Ready(AuthSession),
 }
 
 #[derive(Debug, Clone)]
@@ -96,12 +124,23 @@ pub struct SearchResults {
     pub note_text: Vec<NoteTextHit>,
 }
 
-/// Client for one DevSpace server and the account its token acts as.
+/// Client for one DevSpace server. The bearer token is a session token (or a
+/// static fallback token) and can be replaced at runtime after Google sign-in
+/// or cleared on sign-out; clones share the same token slot.
 #[derive(Clone)]
 pub struct Client {
     base: String,
-    token: Secret<String>,
+    token: Arc<std::sync::Mutex<Option<Secret<String>>>>,
     agent: ureq::Agent,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("base", &self.base)
+            .field("has_token", &self.has_token())
+            .finish()
+    }
 }
 
 fn parse_id(text: &str) -> Result<i64, Error> {
@@ -125,15 +164,46 @@ fn encode_component(value: &str) -> String {
 impl Client {
     /// `base_url` is the server origin, e.g. `http://127.0.0.1:8787`.
     pub fn new(base_url: &str, token: &str) -> Self {
+        let client = Self::new_unauthenticated(base_url);
+        if !token.trim().is_empty() {
+            client.set_token(Some(token));
+        }
+        client
+    }
+
+    /// A client with no bearer token yet (the desktop app signs in first).
+    pub fn new_unauthenticated(base_url: &str) -> Self {
         Self {
             base: base_url.trim().trim_end_matches('/').to_owned(),
-            token: Zeroizing::new(token.to_owned()),
+            token: Arc::new(std::sync::Mutex::new(None)),
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(std::time::Duration::from_secs(10))
                 .timeout_read(std::time::Duration::from_secs(120))
                 .timeout_write(std::time::Duration::from_secs(120))
                 .build(),
         }
+    }
+
+    /// Replaces (or clears) the bearer token for this and every cloned client.
+    pub fn set_token(&self, token: Option<&str>) {
+        let mut slot = self.token.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| Zeroizing::new(t.to_owned()));
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn bearer(&self) -> Option<String> {
+        let slot = self.token.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref()
+            .map(|token| format!("Bearer {}", token.as_str()))
     }
 
     pub fn base_url(&self) -> &str {
@@ -173,8 +243,10 @@ impl Client {
         let mut request = self
             .agent
             .request(method, &url)
-            .set("Authorization", &format!("Bearer {}", self.token.as_str()))
             .set("Accept", "application/json");
+        if let Some(bearer) = self.bearer() {
+            request = request.set("Authorization", &bearer);
+        }
         for (name, value) in headers {
             request = request.set(name, value);
         }
@@ -213,16 +285,90 @@ impl Client {
         Ok(())
     }
 
-    // ---- account ----
+    // ---- account and sign-in ----
+
+    fn account_from_user_dto(dto: &UserDto) -> Result<Account, Error> {
+        Ok(Account {
+            id: parse_id(&dto.id)?,
+            google_sub: dto.google_sub.clone(),
+            email: dto.email.clone(),
+            name: dto.name.clone(),
+        })
+    }
 
     pub fn me(&self) -> Result<Account, Error> {
         let dto: UserDto = self.request("GET", "/me", None, &[])?;
-        Ok(Account {
-            id: parse_id(&dto.id)?,
-            google_sub: dto.google_sub,
-            email: dto.email,
-            name: dto.name,
+        Self::account_from_user_dto(&dto)
+    }
+
+    /// Finishes a desktop browser sign-in on the server: the server exchanges
+    /// the code with Google and returns a session token for this device. The
+    /// client's token is not changed here (call [`Self::set_token`]).
+    pub fn google_desktop_sign_in(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+    ) -> Result<AuthSession, Error> {
+        let dto: AuthSessionDto = self.request(
+            "POST",
+            "/auth/google/desktop",
+            Some(json!({
+                "code": code,
+                "redirectUri": redirect_uri,
+                "codeVerifier": code_verifier,
+            })),
+            &[],
+        )?;
+        Ok(AuthSession {
+            token: Zeroizing::new(dto.token),
+            account: Self::account_from_user_dto(&dto.user)?,
         })
+    }
+
+    /// Starts the mobile device-flow sign-in.
+    pub fn device_sign_in_start(&self) -> Result<DeviceStart, Error> {
+        let dto: DeviceStartDto =
+            self.request("POST", "/auth/google/device/start", Some(json!({})), &[])?;
+        Ok(DeviceStart {
+            device_code: Zeroizing::new(dto.device_code),
+            user_code: dto.user_code,
+            verification_url: dto.verification_url,
+            interval: dto.interval,
+            expires_in: dto.expires_in,
+        })
+    }
+
+    /// One poll of the device-flow sign-in.
+    pub fn device_sign_in_poll(&self, device_code: &str) -> Result<DeviceSignIn, Error> {
+        let dto: DevicePollDto = self.request(
+            "POST",
+            "/auth/google/device/poll",
+            Some(json!({ "deviceCode": device_code })),
+            &[],
+        )?;
+        Ok(match dto.status.as_str() {
+            "pending" => DeviceSignIn::Pending,
+            "slow_down" => DeviceSignIn::SlowDown,
+            "ok" => {
+                let token = dto
+                    .token
+                    .ok_or_else(|| Error::new("the server did not return a session token"))?;
+                let user = dto
+                    .user
+                    .ok_or_else(|| Error::new("the server did not return the account"))?;
+                DeviceSignIn::Ready(AuthSession {
+                    token: Zeroizing::new(token),
+                    account: Self::account_from_user_dto(&user)?,
+                })
+            }
+            _ => return Err(Error::new("the server sent an unexpected sign-in status")),
+        })
+    }
+
+    /// Revokes this device's session on the server (sign out). Best-effort.
+    pub fn sign_out(&self) -> Result<(), Error> {
+        self.request_ignoring_body("POST", "/auth/signout", Some(json!({})), &[])
     }
 
     // ---- projects ----
@@ -691,14 +837,16 @@ impl Client {
             path.push_str(&format!("&taskId={}", task.0));
         }
         let url = format!("{}{}", self.base, path);
-        let result = self
+        let mut request = self
             .agent
             .post(&url)
-            .set("Authorization", &format!("Bearer {}", self.token.as_str()))
             .set("Accept", "application/json")
             .set("Content-Type", "application/octet-stream")
-            .set("Content-Length", &len.to_string())
-            .send(file);
+            .set("Content-Length", &len.to_string());
+        if let Some(bearer) = self.bearer() {
+            request = request.set("Authorization", &bearer);
+        }
+        let result = request.send(file);
         let response = result.map_err(|e| self.map_error(e))?;
         let text = response
             .into_string()
@@ -716,11 +864,11 @@ impl Client {
     /// is renamed into place when complete).
     pub fn download_attachment(&self, id: AttachmentId, dest: &Path) -> Result<(), Error> {
         let url = format!("{}/attachments/{}/content", self.base, id.0);
-        let result = self
-            .agent
-            .get(&url)
-            .set("Authorization", &format!("Bearer {}", self.token.as_str()))
-            .call();
+        let mut request = self.agent.get(&url);
+        if let Some(bearer) = self.bearer() {
+            request = request.set("Authorization", &bearer);
+        }
+        let result = request.call();
         let response = result.map_err(|e| self.map_error(e))?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)

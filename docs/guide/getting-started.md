@@ -4,11 +4,13 @@ Devspace is a workspace for developers. It keeps your projects, tasks, notes, fi
 
 Your data is kept on servers you run: a MySQL database and object storage, which can both be on this computer. A small DevSpace server (`devspace-server`, run from this project with `cargo run -p devspace-server`) sits in front of them, and the desktop app and the phone app both connect to it. See [Settings and data](topic:settings).
 
-## Connecting
+## Signing in
 
-On launch the app connects to the DevSpace server using the address and access token in your data folder: `api_url` (or `api_bind`, default `127.0.0.1:8787`) and `api_token` in `storage.txt` or `.env`, with the token also allowed in your system keychain as `api_token`. The token belongs to one account, named by `api_user`. The app opens that account's projects, tasks, notes, files, credentials, timesheet and vault PIN.
+The desktop app signs in with Google through the DevSpace server. On first launch it shows a **Sign in to DevSpace** screen: click **Sign in with Google**, finish in your browser, and the app returns on its own (the server exchanges the Google sign-in for a session token for this computer). The session is remembered in your system keychain until you sign out from [Settings](topic:settings).
 
-If the server is not running or the token is wrong, the app shows a **Connect to DevSpace** screen with the reason and a **Connect** button to try again. Signing out from [Settings](topic:settings) hides everything from the previous account; **Connect** reopens the same one. See [Settings and data](topic:settings).
+Each Google account has its own projects, tasks, notes, files, credentials, timesheet and vault PIN. Signing out revokes this computer's session and hides everything from the previous account. The phone app signs in with Google too, using a short code you enter at `google.com/device` — see [Mobile companion](topic:mobile).
+
+The server address comes from `api_url` (or `api_bind`, default `127.0.0.1:8787`) in your data folder. Google sign-in needs a **Desktop app** OAuth client (`google_client_id` and `google_client_secret` in `.env` or `storage.txt`, or in your system keychain). If the server is not running or sign-in fails, the screen says why and lets you try again. A static `api_token` with `api_user` still works as a fallback for scripts and headless use. See [Settings and data](topic:settings).
 
 ## The window
 
@@ -19,7 +21,7 @@ If the server is not running or the token is wrong, the app shows a **Connect to
 
 ## First steps
 
-1. **Start the DevSpace server.** Run `cargo run -p devspace-server`; the app connects at launch and opens your account.
+1. **Start the DevSpace server and sign in.** Run `cargo run -p devspace-server`, then click **Sign in with Google** in the app; the session is remembered on this computer.
 2. **Create a project.** Press the plus beside **Projects** (or `Ctrl+Shift+N`), type a name and press Enter.
 3. **Link a git repository.** On the project page, link one or more repositories in the side rail. See [Projects](topic:projects).
 4. **Add tasks.** Use **New task** on the project page. Tasks can have subtasks at any depth. See [Tasks and subtasks](topic:tasks).

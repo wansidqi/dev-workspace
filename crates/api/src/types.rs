@@ -291,6 +291,55 @@ pub struct PinDto {
     pub pin: String,
 }
 
+/// Desktop browser sign-in: what the loopback listener captured, sent to the
+/// server which exchanges it with Google and creates the session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSignInDto {
+    pub code: String,
+    pub redirect_uri: String,
+    pub code_verifier: String,
+}
+
+/// A signed-in session: the bearer token (shown once) and its account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthSessionDto {
+    pub token: String,
+    pub user: UserDto,
+}
+
+/// Mobile device-flow start: show `userCode` and open `verificationUrl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceStartDto {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub interval: u64,
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePollRequestDto {
+    pub device_code: String,
+}
+
+/// Device-flow poll. `status` is `pending`, `slow_down` or `ok`; when `ok`,
+/// `token` and `user` are present.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePollDto {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<UserDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+}
+
 // ---- helpers shared by server and client ----
 
 pub fn status_str(status: TaskStatus) -> &'static str {

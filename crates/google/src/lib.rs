@@ -72,10 +72,13 @@ pub struct AuthSession {
     auth_url: String,
 }
 
-struct AuthCode {
-    code: String,
-    code_verifier: String,
-    redirect_uri: String,
+/// The authorization code captured from the loopback redirect, with what the
+/// server needs to finish the exchange ([`finish`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthCode {
+    pub code: String,
+    pub code_verifier: String,
+    pub redirect_uri: String,
 }
 
 impl AuthSession {
@@ -255,6 +258,21 @@ pub fn start(config: &GoogleConfig) -> Result<AuthSession, GoogleError> {
     })
 }
 
+/// Waits for the browser redirect and returns the authorization code. The
+/// desktop app sends it to its DevSpace server, which runs [`finish`] and
+/// creates a sign-in session. Blocks, so call it on a background task.
+pub fn wait_for_code(session: AuthSession, timeout: Duration) -> Result<AuthCode, GoogleError> {
+    session.wait_for_code(timeout)
+}
+
+/// Finishes a sign-in: exchanges `auth` for tokens and reads the Google
+/// profile. Used by the server after a desktop sign-in.
+pub fn finish(config: &GoogleConfig, auth: &AuthCode) -> Result<GoogleUser, GoogleError> {
+    let agent = agent();
+    let token = exchange_code(&agent, config, auth)?;
+    fetch_user(&agent, &token)
+}
+
 /// Runs the whole browser sign-in: waits for the redirect, exchanges the code
 /// and returns the Google profile. Blocks, so call it on a background task.
 pub fn complete(
@@ -262,10 +280,139 @@ pub fn complete(
     session: AuthSession,
     timeout: Duration,
 ) -> Result<GoogleUser, GoogleError> {
-    let auth = session.wait_for_code(timeout)?;
+    let auth = wait_for_code(session, timeout)?;
+    finish(config, &auth)
+}
+
+// ---- device flow (mobile sign-in with a limited-input-devices client) ----
+
+const DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// A started device login: show `user_code` and send the user to
+/// `verification_url`; poll Google with `poll_device`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLogin {
+    /// Kept zeroized: it authorises polling until the login finishes.
+    pub device_code: Zeroizing<String>,
+    pub user_code: String,
+    pub verification_url: String,
+    /// Minimum seconds between polls.
+    pub interval: u64,
+    pub expires_in: u64,
+}
+
+/// One poll result for a device login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevicePoll {
+    /// The user has not approved yet; poll again after the interval.
+    Pending,
+    /// Polling too fast; wait longer before the next poll.
+    SlowDown,
+    /// Approved: the Google profile is ready.
+    Ready(GoogleUser),
+    /// The user refused the sign-in.
+    Denied,
+    /// The code expired before approval; start a new login.
+    Expired,
+}
+
+fn parse_device_login(value: &Value) -> Result<DeviceLogin, GoogleError> {
+    let device_code = value
+        .get("device_code")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(|t| Zeroizing::new(t.to_owned()))
+        .ok_or_else(|| GoogleError::Api("Google did not return a device code".into()))?;
+    let user_code = value
+        .get("user_code")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| GoogleError::Api("Google did not return a user code".into()))?
+        .to_owned();
+    let verification_url = value
+        .get("verification_url")
+        .or_else(|| value.get("verification_uri"))
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("https://www.google.com/device")
+        .to_owned();
+    Ok(DeviceLogin {
+        device_code,
+        user_code,
+        verification_url,
+        interval: value.get("interval").and_then(Value::as_u64).unwrap_or(5),
+        expires_in: value
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .unwrap_or(1800),
+    })
+}
+
+/// Starts a Google OAuth device login. The client must be an OAuth client of
+/// type "TVs and Limited Input devices". Blocks on HTTPS.
+pub fn start_device(config: &GoogleConfig) -> Result<DeviceLogin, GoogleError> {
+    if config.client_id.trim().is_empty() || config.client_secret.trim().is_empty() {
+        return Err(GoogleError::NotConfigured);
+    }
     let agent = agent();
-    let token = exchange_code(&agent, config, &auth)?;
-    fetch_user(&agent, &token)
+    let response = agent
+        .post(DEVICE_CODE_URL)
+        .set("Accept", "application/json")
+        .send_form(&[
+            ("client_id", config.client_id.trim()),
+            ("scope", "openid email profile"),
+        ]);
+    let value = finish_json(response)?;
+    parse_device_login(&value)
+}
+
+/// One poll of a device login. `Pending`/`SlowDown` mean call again after a
+/// pause; the result is `Ready` once the user approved in their browser.
+pub fn poll_device(config: &GoogleConfig, device_code: &str) -> Result<DevicePoll, GoogleError> {
+    let agent = agent();
+    let response = agent
+        .post(TOKEN_URL)
+        .set("Accept", "application/json")
+        .send_form(&[
+            ("client_id", config.client_id.trim()),
+            ("client_secret", config.client_secret.as_str()),
+            ("device_code", device_code),
+            ("grant_type", DEVICE_GRANT),
+        ]);
+    // Pending/denied/expired come back as an HTTP 400 with a JSON `error`
+    // field, so read the body on both success and status errors.
+    let value: Value = match response {
+        Ok(response) => response
+            .into_json::<Value>()
+            .map_err(|e| GoogleError::Network(e.to_string()))?,
+        Err(ureq::Error::Status(_, response)) => {
+            let body = response.into_string().unwrap_or_default();
+            serde_json::from_str(&body).unwrap_or(Value::Null)
+        }
+        Err(e) => return Err(network(e)),
+    };
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        return Ok(match error {
+            "authorization_pending" => DevicePoll::Pending,
+            "slow_down" => DevicePoll::SlowDown,
+            "access_denied" => DevicePoll::Denied,
+            "expired_token" => DevicePoll::Expired,
+            other => return Err(GoogleError::Api(format!("Google answered: {other}"))),
+        });
+    }
+    let Some(token) = value
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    else {
+        return Err(GoogleError::Api(
+            "Google did not return an access token".into(),
+        ));
+    };
+    let token = Zeroizing::new(token.to_owned());
+    let user = fetch_user(&agent, &token)?;
+    Ok(DevicePoll::Ready(user))
 }
 
 fn random_bytes(len: usize) -> Vec<u8> {
@@ -604,5 +751,30 @@ mod tests {
             session.wait_for_code(Duration::from_millis(30)),
             Err(GoogleError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn device_login_parsing_reads_google_answers() {
+        let value: Value = serde_json::from_str(
+            r#"{"device_code":"dev","user_code":"ABCD-EFGH","verification_url":"https://www.google.com/device","interval":5,"expires_in":1800}"#,
+        )
+        .unwrap();
+        let login = parse_device_login(&value).unwrap();
+        assert_eq!(login.device_code.as_str(), "dev");
+        assert_eq!(login.user_code, "ABCD-EFGH");
+        assert_eq!(login.verification_url, "https://www.google.com/device");
+        assert_eq!(login.interval, 5);
+        assert_eq!(login.expires_in, 1800);
+
+        let minimal: Value =
+            serde_json::from_str(r#"{"device_code":"d","user_code":"U"}"#).unwrap();
+        let login = parse_device_login(&minimal).unwrap();
+        assert_eq!(login.interval, 5, "default interval");
+        assert_eq!(
+            login.verification_url, "https://www.google.com/device",
+            "default verification URL"
+        );
+        assert!(parse_device_login(&serde_json::json!({"user_code":"U"})).is_err());
+        assert!(parse_device_login(&serde_json::json!({"device_code":"d"})).is_err());
     }
 }

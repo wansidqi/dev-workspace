@@ -379,6 +379,14 @@ impl AppState {
         Ok(self.adopt_account(account))
     }
 
+    /// Applies a fresh sign-in session: the new device token goes onto the
+    /// client (this and every cloned client) and the workspace switches to the
+    /// session's account.
+    pub fn adopt_session(&mut self, session: devspace_api::AuthSession) -> User {
+        self.api.set_token(Some(session.token.as_str()));
+        self.adopt_account(session.account)
+    }
+
     /// Switches the workspace to the account returned by the server.
     pub fn adopt_account(&mut self, account: devspace_api::Account) -> User {
         let user = User {

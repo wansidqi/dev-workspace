@@ -1,22 +1,30 @@
 //! `devspace-server`: the DevSpace HTTP API in front of the shared MySQL 8
-//! database and object storage, used by the desktop app (and the mobile
-//! companion) so every client goes through the same data.
+//! database and object storage, used by the desktop app and the mobile
+//! companion so every client goes through the same data.
 //!
-//! Settings come from the same files as before: `storage.txt` and `.env` in
-//! the data directory plus the OS keychain (account `api_token`) for the
-//! token. `api_user` names the account (email or Google subject id) the token
-//! acts as; `api_bind` sets the listen address (default `127.0.0.1:8787`).
-//! `DEVSPACE_DATA_DIR` replaces the OS data folder. See
-//! `crates/storage/src/config.rs` (`HttpConfig`).
+//! Sign-in is Google sign-in: the desktop app uses a browser loopback flow
+//! with the `google_client_id` / `google_client_secret` OAuth client; the
+//! mobile app uses Google's device flow with a "TVs and Limited Input
+//! devices" OAuth client (`google_device_client_id` /
+//! `google_device_client_secret`). Each successful sign-in creates a
+//! per-device session token (stored hashed in the `sessions` table). An
+//! optional static fallback token (`api_token` + `api_user`) still works for
+//! scripts and headless use.
+//!
+//! Settings come from `storage.txt` and `.env` in the data directory plus the
+//! OS keychain. `api_bind` sets the listen address (default
+//! `127.0.0.1:8787`), `api_url` the URL clients use. `DEVSPACE_DATA_DIR`
+//! replaces the OS data folder. See `crates/storage/src/config.rs`.
 
 use std::sync::Arc;
 
+use devspace_api::Secret;
 use devspace_storage::{
     register_machine, run_migrations, HttpConfig, Storage, UserRepo, WorkspacePaths,
 };
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().init();
+    tracing_subscriber::fmt::init();
     // `DEVSPACE_DATA_DIR` replaces the OS data folder (same meaning as the
     // desktop app's debug override), for running against another workspace.
     let paths = match std::env::var_os("DEVSPACE_DATA_DIR") {
@@ -30,24 +38,36 @@ fn main() -> anyhow::Result<()> {
     let conn = storage.connect()?;
     run_migrations(&conn)?;
     register_machine(&conn, "devspace-server")?;
-    let user = if cfg.user.contains('@') {
-        UserRepo::find_by_email(&conn, &cfg.user)?
-    } else {
-        UserRepo::find_by_google_sub(&conn, &cfg.user)?
-    }
-    .ok_or_else(|| {
-        anyhow::anyhow!(
-            "no account matches api_user `{}`; sign in once with that account first",
-            cfg.user
-        )
-    })?;
+    let static_auth = match (&cfg.user, &cfg.token) {
+        (Some(account), Some(token)) => {
+            let user = if account.contains('@') {
+                UserRepo::find_by_email(&conn, account)?
+            } else {
+                UserRepo::find_by_google_sub(&conn, account)?
+            }
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no account matches api_user `{account}`; sign in once with that account \
+                     (or remove api_token/api_user to use Google sign-in only)"
+                )
+            })?;
+            Some((Secret::new(token.as_str().to_owned()), user.id))
+        }
+        _ => None,
+    };
     drop(conn);
 
     let server = Arc::new(
         tiny_http::Server::http(&cfg.bind)
             .map_err(|e| anyhow::anyhow!("could not listen on {}: {e}", cfg.bind))?,
     );
-    tracing::info!(bind = %cfg.bind, account = %user.email, "devspace-server listening");
-    devspace_server::serve_on(server, storage, user.id, cfg.token);
+    tracing::info!(
+        bind = %cfg.bind,
+        static_token = static_auth.is_some(),
+        google_desktop = storage.google.is_some(),
+        google_device = storage.device_google.is_some(),
+        "devspace-server listening"
+    );
+    devspace_server::serve_on(server, storage, static_auth);
     Ok(())
 }

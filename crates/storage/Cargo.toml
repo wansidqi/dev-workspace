@@ -14,6 +14,9 @@ dirs.workspace = true
 chacha20poly1305 = "0.10"
 keyring = "3"
 zeroize = "1"
+# SHA-256 for hashing sign-in session tokens before they are stored (already
+# in the dependency tree via RustCrypto; a direct dependency for clarity).
+sha2 = "0.10"
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "buffer-pool", "rustls-tls-ring"] }
 rusty-s3 = "0.12"
 ureq = "2"

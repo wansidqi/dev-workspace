@@ -1,9 +1,21 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Text, View } from 'nitro-ui-renderer'
+import { Linking } from 'nitro-links'
 import { useStore } from '../store'
 import { useTheme } from '../theme'
 import type { ThemeMode } from '../theme'
+import * as api from '../api'
 import { Button, Card, Chip, Screen, SectionTitle, Segmented, TextField } from '../ui'
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+interface DeviceSignInState {
+  deviceCode: string
+  userCode: string
+  verificationUrl: string
+}
 
 export function SettingsScreen() {
   const { state, actions } = useStore()
@@ -11,58 +23,170 @@ export function SettingsScreen() {
   const [draftUrl, setDraftUrl] = useState(state.settings.baseUrl)
   const [draftToken, setDraftToken] = useState('')
   const [confirmReset, setConfirmReset] = useState(false)
+  const [device, setDevice] = useState<DeviceSignInState | null>(null)
+  const [signInError, setSignInError] = useState<string | null>(null)
+  const [signingIn, setSigningIn] = useState(false)
+  const [connectingToken, setConnectingToken] = useState(false)
+  const pollEpoch = useRef(0)
   const { settings } = state
 
-  const connect = () => {
+  const baseUrl = (): string => draftUrl.trim().replace(/\/+$/, '')
+
+  // Cancel a pending device sign-in when the screen closes.
+  useEffect(() => () => {
+    pollEpoch.current += 1
+  }, [])
+
+  const connectWithToken = () => {
+    setSignInError(null)
+    setConnectingToken(true)
     void actions.connect({
-      baseUrl: draftUrl.trim().replace(/\/+$/, ''),
+      baseUrl: baseUrl(),
       token: draftToken.trim() === '' ? null : draftToken.trim(),
-    })
+    }).finally(() => setConnectingToken(false))
+  }
+
+  /** Starts Google's device flow on the server, opens the verification page
+   * and polls until the user approves or it expires. */
+  const signInWithGoogle = async () => {
+    if (signingIn || baseUrl() === '') return
+    setSignInError(null)
+    setSigningIn(true)
+    const epoch = ++pollEpoch.current
+    const cfg = { baseUrl: baseUrl(), token: null }
+    try {
+      const start = await api.deviceSignInStart(cfg)
+      if (epoch !== pollEpoch.current) return
+      setDevice({ deviceCode: start.deviceCode, userCode: start.userCode, verificationUrl: start.verificationUrl })
+      try {
+        await Linking.openURL(start.verificationUrl)
+      } catch {
+        // The user can type the URL shown on screen into their browser.
+      }
+      let intervalMs = Math.max(1, start.interval) * 1000
+      const deadline = Date.now() + Math.max(60, start.expiresIn) * 1000
+      while (epoch === pollEpoch.current && Date.now() < deadline) {
+        await sleep(intervalMs)
+        if (epoch !== pollEpoch.current) return
+        try {
+          const poll = await api.deviceSignInPoll(cfg, start.deviceCode)
+          if (poll.status === 'ok') {
+            if (epoch !== pollEpoch.current) return
+            setDevice(null)
+            await actions.connect({ baseUrl: baseUrl(), token: poll.token })
+            return
+          }
+          if (poll.status === 'slow_down') intervalMs += 5000
+        } catch (e) {
+          // Denied, expired or a network error ends this attempt.
+          throw e
+        }
+      }
+      if (epoch === pollEpoch.current) {
+        setDevice(null)
+        setSignInError('The sign-in code expired. Tap Sign in with Google to try again.')
+      }
+    } catch (e) {
+      if (epoch !== pollEpoch.current) return
+      setDevice(null)
+      setSignInError(e instanceof Error ? e.message : 'Google sign-in failed.')
+    } finally {
+      if (epoch === pollEpoch.current) setSigningIn(false)
+    }
+  }
+
+  const cancelSignIn = () => {
+    pollEpoch.current += 1
+    setDevice(null)
+    setSigningIn(false)
+    setSignInError(null)
+  }
+
+  const signOut = () => {
+    pollEpoch.current += 1
+    setDevice(null)
+    setSigningIn(false)
+    setSignInError(null)
+    void actions.signOut()
   }
 
   return (
     <Screen>
       <Text fontSize={28} fontWeight="bold" color={t.textPrimary}>Settings</Text>
 
-      <SectionTitle title="Server connection" />
+      <SectionTitle title="Server & sign-in" />
       <Card>
         <View layout={{ gap: 12 }}>
           <Text fontSize={13} color={t.textSecondary}>
             {settings.connected
-              ? `Connected to ${settings.baseUrl}. Local changes are pushed to the server (best-effort) and shown in Sync status below on failure.`
-              : 'Point the app at your DevSpace sync server (see mobile/README.md for the API contract). Leave the URL blank to stay on this device\'s demo data.'}
+              ? `Signed in at ${settings.baseUrl}. Local changes are sent to the server as you make them; the workspace is cached for offline reading.`
+              : 'Sign in with Google through your DevSpace server (run devspace-server on your computer, set its api_url or api_bind for your network, and add a Google OAuth client for mobile sign-in).'}
           </Text>
           <TextField
             key={`url-${settings.baseUrl}`}
             label="Server base URL"
-            placeholder="https://devspace.example.com"
+            placeholder="http://192.168.1.10:8787"
             defaultValue={settings.baseUrl}
             onChanged={setDraftUrl}
           />
-          <TextField
-            label="Access token (this session only)"
-            placeholder="Bearer token — never stored on disk"
-            onChanged={setDraftToken}
-          />
+
+          {settings.connected ? (
+            <View layout={{ gap: 10 }}>
+              <Text fontSize={13} color={t.success}>Signed in. This device has its own revocable session.</Text>
+              <View layout={{ flexDirection: 'row', gap: 8 }}>
+                <Button title="Sign out" variant="ghost" onPress={signOut} />
+              </View>
+            </View>
+          ) : device !== null ? (
+            <View layout={{ gap: 10 }}>
+              <Text fontSize={13} color={t.textPrimary}>
+                {`Open ${device.verificationUrl} and enter this code:`}
+              </Text>
+              <View
+                layout={{ paddingVertical: 12, paddingHorizontal: 16, alignItems: 'center', borderWidth: 1 }}
+                style={{ background: t.surfaceSunken, borderColor: t.borderLight, cornerRadius: 8 }}
+              >
+                <Text fontSize={28} fontWeight="bold" color={t.accent} numberOfLines={1} iosRenderer="core-text">{device.userCode}</Text>
+              </View>
+              <Text fontSize={12} color={t.textMuted}>
+                Waiting for you to approve it in your browser… Keep this screen open.
+              </Text>
+              <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                <Button title="Open browser again" variant="ghost" onPress={() => { Linking.openURL(device.verificationUrl).catch(() => undefined) }} />
+                <Button title="Cancel" variant="ghost" onPress={cancelSignIn} />
+              </View>
+            </View>
+          ) : (
+            <View layout={{ gap: 10 }}>
+              <Button
+                title={signingIn ? 'Starting sign-in…' : 'Sign in with Google'}
+                onPress={() => { void signInWithGoogle() }}
+                disabled={signingIn || baseUrl() === ''}
+              />
+              {signInError !== null && <Text fontSize={13} color={t.danger}>{signInError}</Text>}
+              <Text fontSize={12} color={t.textMuted}>
+                Uses Google's device sign-in: you approve a short code in your browser and the server
+                gives this phone its own session token. The token is kept on the phone so you stay
+                signed in; Sign out revokes it.
+              </Text>
+              <TextField
+                key={`token-${settings.baseUrl}`}
+                label="Or paste an access token (fallback)"
+                placeholder="Only if your server has api_token configured"
+                onChanged={setDraftToken}
+              />
+              <View layout={{ flexDirection: 'row' }}>
+                <Button
+                  title={connectingToken || state.syncing ? 'Connecting…' : 'Connect with token'}
+                  variant="ghost"
+                  onPress={connectWithToken}
+                  disabled={state.syncing || baseUrl() === ''}
+                />
+              </View>
+            </View>
+          )}
           {state.syncing && <Text fontSize={13} color={t.textSecondary}>Connecting…</Text>}
           {state.syncError !== null && <Text fontSize={13} color={t.danger}>{state.syncError}</Text>}
-          {settings.connected && !state.syncing && (
-            <Text fontSize={13} color={t.success}>Connected and synced.</Text>
-          )}
-          <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
-            <Button
-              title={state.syncing ? 'Connecting…' : 'Connect & sync'}
-              onPress={connect}
-              disabled={state.syncing || draftUrl.trim() === ''}
-            />
-            {settings.connected && (
-              <Button title="Disconnect" variant="ghost" onPress={actions.disconnect} />
-            )}
-          </View>
-          <Text fontSize={12} color={t.textMuted}>
-            The token lives in memory only and is cleared on disconnect or relaunch. Use a revocable,
-            short-lived token.
-          </Text>
         </View>
       </Card>
 

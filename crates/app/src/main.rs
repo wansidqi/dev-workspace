@@ -422,8 +422,8 @@ impl Root {
         cx.notify();
     }
 
-    /// Leaves the current Google account, forgets it on this computer and
-    /// shows the sign-in screen again.
+    /// Leaves the current account, revokes this device's session on the
+    /// server, forgets the stored token and shows the sign-in screen again.
     pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.update(cx, |store, cx| {
             store.update(cx, |s| {
@@ -433,6 +433,16 @@ impl Root {
             });
             store.save_now();
         });
+        let api = self.state.read(cx).api_client();
+        if api.has_token() {
+            // Best-effort revocation; the local token is cleared either way.
+            let revoke = api.clone();
+            std::thread::spawn(move || {
+                let _ = revoke.sign_out();
+            });
+        }
+        let _ = devspace_storage::clear_session_token();
+        api.set_token(None);
         self.state.update(cx, |state, cx| {
             state.sign_out();
             cx.notify();
@@ -1205,16 +1215,28 @@ fn init_data() -> Result<(WorkspacePaths, Client)> {
         .ok_or_else(|| anyhow::anyhow!("could not resolve OS data directory"))?;
     paths.ensure_dirs(None)?;
     let config = devspace_storage::HttpConfig::load(paths.root()).context(
-        "could not read the DevSpace server settings (api_url/api_bind, api_user, api_token \
-         in storage.txt or .env)",
+        "could not read the DevSpace server settings (api_url/api_bind in storage.txt or .env)",
     )?;
-    let client = Client::new(&config.url, config.token.as_str());
+    // The static fallback token wins when configured; otherwise the session
+    // token saved in the OS keychain by the last Google sign-in is used. Any
+    // failure is shown on the sign-in screen.
+    let client = match &config.token {
+        Some(token) => Client::new(&config.url, token.as_str()),
+        None => {
+            let client = Client::new_unauthenticated(&config.url);
+            if let Some(token) = devspace_storage::load_session_token() {
+                client.set_token(Some(token.as_str()));
+            }
+            client
+        }
+    };
     Ok((paths, client))
 }
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let (paths, client) = init_data()?;
+    let google_credentials = devspace_storage::load_google_credentials(paths.root());
 
     gpui_platform::application().run(move |cx: &mut App| {
         theme::install_fonts(cx);
@@ -1354,8 +1376,15 @@ fn main() -> Result<()> {
                     let signed_in = state.read(cx).current_user.is_some();
                     let root: Entity<Root> = cx.entity();
                     let root_for_sign_in = root.clone();
+                    let google_for_sign_in = google_credentials.clone();
                     let sign_in = cx.new(|cx| {
-                        let mut view = SignInView::new(cx, state.clone(), settings.clone(), theme);
+                        let mut view = SignInView::new(
+                            cx,
+                            state.clone(),
+                            settings.clone(),
+                            theme,
+                            google_for_sign_in,
+                        );
                         view.on_signed_in = Some(Box::new(move |window, cx| {
                             root_for_sign_in.update(cx, |root, cx| root.on_signed_in(window, cx));
                         }));

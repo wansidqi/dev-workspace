@@ -12,15 +12,16 @@ import type { ThemeMode } from './theme'
 
 // Local-first store. One state tree holds the whole workspace cache; in demo
 // mode it is the only store, in API mode it is a cache in front of the server.
-// Persisted to MMKV as JSON (unencrypted — app-scoped settings and cache only;
-// the API token is deliberately session-only and secret values are never
-// stored here, see README "Security").
+// Persisted to MMKV as JSON (unencrypted — app-scoped cache/settings). The
+// bearer token is the device's revocable Google sign-in session; it is stored
+// here so the phone stays signed in until Sign out, never a Google password.
+// Secret vault values are never stored on the device.
 
 export interface Settings {
   baseUrl: string
   themeMode: ThemeMode
   reduceTransparency: boolean
-  /** In-memory only, by design. */
+  /** Per-device session token from Google sign-in (or a static fallback). */
   token: string | null
   connected: boolean
 }
@@ -83,7 +84,7 @@ function loadInitial(): WorkspaceState {
   let settings = defaults
   try {
     const raw = kv().get(SETTINGS_KEY)
-    if (raw !== undefined) settings = { ...defaults, ...(JSON.parse(raw) as Partial<Settings>), token: null, connected: false }
+    if (raw !== undefined) settings = { ...defaults, ...(JSON.parse(raw) as Partial<Settings>), connected: false }
   } catch { /* keep defaults */ }
 
   let data: DemoData
@@ -103,6 +104,9 @@ export interface StoreActions {
   setToken(token: string | null): void
   connect(overrides?: { baseUrl: string; token: string | null }): Promise<void>
   disconnect(): void
+  /** Revokes the session on the server (best effort), forgets the token and
+   * returns to the demo workspace. */
+  signOut(): Promise<void>
   resetDemoData(): void
 
   createProject(name: string, description: string): Project
@@ -152,7 +156,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const { settings, syncError: _s, syncing: _y, ...data } = s
     try {
       kv().set(DATA_KEY, JSON.stringify(data))
-      const { token: _t, connected: _c, ...persisted } = settings
+      // Keep the session token so the phone stays signed in across launches.
+      const { connected: _c, ...persisted } = settings
       kv().set(SETTINGS_KEY, JSON.stringify(persisted))
     } catch { /* storage unavailable: the session still works in-memory */ }
   }, [])
@@ -302,6 +307,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       invalidateHydration()
       mutate((s) => ({ syncing: false, settings: { ...s.settings, connected: false, token: null } }))
     },
+    signOut: async () => {
+      const { settings } = stateRef.current
+      if (settings.token !== null && settings.baseUrl !== '') {
+        try {
+          await api.signOut({ baseUrl: settings.baseUrl, token: settings.token })
+        } catch {
+          // Revocation is best effort; the local token is dropped either way.
+        }
+      }
+      invalidateHydration()
+      kv().remove(DATA_KEY)
+      mutate((s) => ({
+        ...seedDemoData(),
+        syncing: false,
+        syncError: null,
+        // Keep the server URL so signing in again is one tap.
+        settings: { ...s.settings, connected: false, token: null },
+      }))
+    },
     resetDemoData: () => {
       invalidateHydration()
       kv().remove(DATA_KEY)
@@ -423,6 +447,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return value
     },
   }), [config, fetchNoteBody, hydrateNotesInBackground, invalidateHydration, mutate, push])
+
+  // Stay signed in across launches: a saved session token with a server URL
+  // reconnects once on mount (the token was revoked on Sign out, so it is
+  // only present for an active session).
+  const autoConnectTried = useRef(false)
+  useEffect(() => {
+    if (autoConnectTried.current) return
+    autoConnectTried.current = true
+    const s = stateRef.current.settings
+    if (!s.connected && s.token !== null && s.baseUrl !== '') {
+      void actions.connect({ baseUrl: s.baseUrl, token: s.token })
+    }
+    // Run once on mount; actions is stable enough for this single call.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const value = useMemo(() => ({ state, actions }), [state, actions])
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>
