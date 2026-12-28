@@ -32,9 +32,9 @@ mod vault_record;
 pub use attachments::AttachmentRepo;
 pub use commit_links::CommitLinkRepo;
 pub use config::{
-    load_device_google_credentials, load_google_credentials, new_id, object_key,
-    save_google_credentials, scratch_connection, scratch_storage, GoogleCredentials, HttpConfig,
-    ScratchDatabase, Storage,
+    load_device_google_credentials, load_google_credentials, load_google_web_client_id, new_id,
+    object_key, save_google_credentials, scratch_connection, scratch_storage, GoogleCredentials,
+    HttpConfig, ScratchDatabase, Storage,
 };
 pub use credentials::CredentialRepo;
 pub use db::{Connection, MysqlConfig};

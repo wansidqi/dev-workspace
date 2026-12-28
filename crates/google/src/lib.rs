@@ -16,6 +16,9 @@ use ureq::serde_json::{self, Value};
 use zeroize::Zeroizing;
 
 mod encoding;
+mod id_token;
+
+pub use id_token::verify_id_token;
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -588,6 +591,22 @@ mod tests {
             b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
         ));
         assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+
+    #[test]
+    fn base64url_decode_round_trips_and_rejects_junk() {
+        assert_eq!(encoding::base64url_decode("").as_deref(), Some(&[][..]));
+        assert_eq!(encoding::base64url_decode("Zg").unwrap(), b"f");
+        assert_eq!(encoding::base64url_decode("Zm8").unwrap(), b"fo");
+        assert_eq!(encoding::base64url_decode("Zm9v").unwrap(), b"foo");
+        let bytes: Vec<u8> = (0u8..=255).collect();
+        assert_eq!(
+            encoding::base64url_decode(&encoding::base64url(&bytes)).unwrap(),
+            bytes
+        );
+        for junk in ["Z", "Zm9v=", "Zm 9v", "Zm9v\n", "Zm+v", "Zm/v"] {
+            assert_eq!(encoding::base64url_decode(junk), None, "{junk:?}");
+        }
     }
 
     #[test]

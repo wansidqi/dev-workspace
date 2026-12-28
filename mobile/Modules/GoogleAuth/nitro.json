@@ -1,0 +1,22 @@
+{
+  "environment": "bare",
+  "cxxNamespace": [
+    "app",
+    "googleauth"
+  ],
+  "apple": {
+    "moduleName": "GoogleAuth"
+  },
+  "android": {
+    "namespace": [
+      "app",
+      "googleauth"
+    ],
+    "cxxLibName": "GoogleAuth"
+  },
+  "ignorePaths": [
+    "**/node_modules",
+    "**/.build",
+    "**/.swiftpm"
+  ]
+}

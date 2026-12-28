@@ -4,12 +4,13 @@
 //!
 //! Sign-in is Google sign-in: the desktop app uses a browser loopback flow
 //! with the `google_client_id` / `google_client_secret` OAuth client; the
-//! mobile app uses Google's device flow with a "TVs and Limited Input
-//! devices" OAuth client (`google_device_client_id` /
-//! `google_device_client_secret`). Each successful sign-in creates a
-//! per-device session token (stored hashed in the `sessions` table). An
-//! optional static fallback token (`api_token` + `api_user`) still works for
-//! scripts and headless use.
+//! Android app uses native Credential Manager ID tokens verified against the
+//! `google_web_client_id` Web client; the mobile device flow (kept as a
+//! fallback) uses a "TVs and Limited Input devices" OAuth client
+//! (`google_device_client_id` / `google_device_client_secret`). Each
+//! successful sign-in creates a per-device session token (stored hashed in
+//! the `sessions` table). An optional static fallback token (`api_token` +
+//! `api_user`) still works for scripts and headless use.
 //!
 //! Settings come from `storage.txt` and `.env` in the data directory plus the
 //! OS keychain. `api_bind` sets the listen address (default
@@ -66,6 +67,7 @@ fn main() -> anyhow::Result<()> {
         static_token = static_auth.is_some(),
         google_desktop = storage.google.is_some(),
         google_device = storage.device_google.is_some(),
+        google_android = storage.google_web_client_id.is_some(),
         "devspace-server listening"
     );
     devspace_server::serve_on(server, storage, static_auth);

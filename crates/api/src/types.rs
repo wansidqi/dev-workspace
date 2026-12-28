@@ -326,6 +326,24 @@ pub struct DevicePollRequestDto {
     pub device_code: String,
 }
 
+/// Android native sign-in start: the Web client ID to pass to Credential
+/// Manager and the one-time nonce the ID token must carry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidAuthConfigDto {
+    pub web_client_id: String,
+    pub nonce: String,
+}
+
+/// Android native sign-in: a Google ID token from Credential Manager plus
+/// the nonce it was requested with.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidSignInDto {
+    pub id_token: String,
+    pub nonce: String,
+}
+
 /// Device-flow poll. `status` is `pending`, `slow_down` or `ok`; when `ok`,
 /// `token` and `user` are present.
 #[derive(Debug, Clone, Serialize, Deserialize)]

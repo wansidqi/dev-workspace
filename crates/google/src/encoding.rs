@@ -1,6 +1,7 @@
-//! The two small encodings PKCE needs: SHA-256 and unpadded base64url. Kept
-//! here so the sign-in crate does not need additional crates for a few lines
-//! of arithmetic; tests pin both to published vectors.
+//! The small encodings PKCE and ID-token verification need: SHA-256 and
+//! unpadded base64url. Kept here so the sign-in crate does not need
+//! additional crates for a few lines of arithmetic; tests pin both to
+//! published vectors.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -94,4 +95,36 @@ pub fn base64url(data: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Decodes unpadded base64url (JWT segments and JWK parameters). Returns
+/// `None` for padding, whitespace, non-alphabet characters or a length that
+/// cannot occur (`len % 4 == 1`), so malformed input never partially decodes.
+pub fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 4 == 1 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(text.len());
+    for &b in text.as_bytes() {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        values.push(value as u32);
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    for chunk in values.chunks(4) {
+        let n = chunk.iter().fold(0u32, |acc, &v| (acc << 6) | v);
+        match chunk.len() {
+            4 => out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]),
+            3 => out.extend_from_slice(&[(n >> 10) as u8, (n >> 2) as u8]),
+            2 => out.push((n >> 4) as u8),
+            _ => return None,
+        }
+    }
+    Some(out)
 }

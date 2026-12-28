@@ -8,7 +8,7 @@ Your data is kept on servers you run: a MySQL database and object storage, which
 
 The desktop app signs in with Google through the DevSpace server. On first launch it shows a **Sign in to DevSpace** screen: click **Sign in with Google**, finish in your browser, and the app returns on its own (the server exchanges the Google sign-in for a session token for this computer). The session is remembered in your system keychain until you sign out from [Settings](topic:settings).
 
-Each Google account has its own projects, tasks, notes, files, credentials, timesheet and vault PIN. Signing out revokes this computer's session and hides everything from the previous account. The phone app signs in with Google too, using a short code you enter at `google.com/device` — see [Mobile companion](topic:mobile).
+Each Google account has its own projects, tasks, notes, files, credentials, timesheet and vault PIN. Signing out revokes this computer's session and hides everything from the previous account. The phone app signs in with Google too — on Android through the system account picker, elsewhere with a short code at `google.com/device` — see [Mobile companion](topic:mobile).
 
 The server address comes from `api_url` (or `api_bind`, default `127.0.0.1:8787`) in your data folder. Google sign-in needs a **Desktop app** OAuth client (`google_client_id` and `google_client_secret` in `.env` or `storage.txt`, or in your system keychain). If the server is not running or sign-in fails, the screen says why and lets you try again. A static `api_token` with `api_user` still works as a fallback for scripts and headless use. See [Settings and data](topic:settings).
 

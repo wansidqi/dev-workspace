@@ -1444,6 +1444,8 @@ name = "devspace-google"
 version = "0.1.0"
 dependencies = [
  "chacha20poly1305",
+ "ring",
+ "serde_json",
  "thiserror 1.0.69",
  "ureq",
  "url",

@@ -32,10 +32,13 @@ Everything works offline: create projects/tasks/notes, cycle statuses, edit
 descriptions, search. "Reset demo data" in Settings restores the sample.
 
 **Connected mode.** Enter the server base URL in Settings → Server & sign-in
-and tap **Sign in with Google**: Google's device flow is brokered by the
-server (a short code is shown and `google.com/device` opens; once approved the
-server returns a per-device session token stored in MMKV so the phone stays
-signed in until Sign out, which revokes it). The server is `crates/server`
+and tap **Sign in with Google**: on Android the native Credential Manager
+picker returns a Google ID token and the server verifies it (signature,
+audience and a one-time nonce) and returns a per-device session token stored
+in MMKV so the phone stays signed in until Sign out, which revokes it. Where
+native sign-in is unavailable (other platforms, or a server without a Web
+client configured) the app falls back to Google's device flow brokered by
+the server (a short code at `google.com/device`). The server is `crates/server`
 (`cargo run -p devspace-server`), which exposes the same MySQL 8 database and
 object storage the desktop app uses — see "Running the server" below.
 A static fallback token can still be pasted in Settings if the server has
@@ -70,17 +73,29 @@ directory:
 - `google_client_id` / `google_client_secret` — the **Desktop app** Google
   OAuth client used for desktop sign-in (also `GOOGLE_CLIENT_ID` /
   `GOOGLE_CLIENT_SECRET` in `.env` or the keychain).
+- `google_web_client_id` — a **Web application** Google OAuth client ID
+  (`GOOGLE_WEB_CLIENT_ID` in `.env` or the keychain): the audience Android
+  native sign-in ID tokens are issued to. Only the public ID is configured;
+  verification needs no secret. Android native sign-in also requires an
+  **Android** OAuth client registered in the same Google Cloud project for
+  package `com.devspace.mobile` and your signing key's SHA-1 (the debug
+  keystore's today, since release builds are signed with it; register your
+  own keystore's SHA-1 too if you ever sign releases differently) so Play
+  services will mint tokens for the app.
 - `google_device_client_id` / `google_device_client_secret` — a Google OAuth
-  client of type **TVs and Limited Input devices** used for the phone's device
-  sign-in (also `GOOGLE_DEVICE_CLIENT_ID` / `GOOGLE_DEVICE_CLIENT_SECRET`).
-  Create it in Google Cloud Console → Credentials; no redirect URI is needed.
+  client of type **TVs and Limited Input devices** used for the phone's
+  device-flow fallback sign-in (also `GOOGLE_DEVICE_CLIENT_ID` /
+  `GOOGLE_DEVICE_CLIENT_SECRET`). Create it in Google Cloud Console →
+  Credentials; no redirect URI is needed.
 - Optional static fallback: `api_user` (email or Google subject id) and
   `api_token` (also keychain account `api_token`). Only used when both are
   set; scripts and headless clients can send it as a bearer token.
 
 Sign-in endpoints (public): `POST /auth/google/desktop` (code + PKCE verifier
-from the desktop loopback flow), `POST /auth/google/device/start`,
-`POST /auth/google/device/poll`. Each successful sign-in creates a row in the
+from the desktop loopback flow), `GET /auth/google/android` +
+`POST /auth/google/android` (Web client ID + one-time nonce, then the ID
+token), `POST /auth/google/device/start`, `POST /auth/google/device/poll`.
+Each successful sign-in creates a row in the
 `sessions` table (migration 4; only the SHA-256 hash of the token is stored)
 and returns the bearer token once. `POST /auth/signout` (authenticated)
 revokes the calling session. The server caches token → account in memory so
@@ -103,7 +118,8 @@ are `{"error": "..."}`.
 | Endpoint | Used for |
 | --- | --- |
 | `GET /health` | connection check (no auth) |
-| `POST /auth/google/device/start`, `POST /auth/google/device/poll`, `POST /auth/signout` | Google device sign-in and sign-out (no auth for the first two) |
+| `GET /auth/google/android`, `POST /auth/google/android` | Android native sign-in config (Web client ID + nonce) and ID-token exchange (no auth) |
+| `POST /auth/google/device/start`, `POST /auth/google/device/poll`, `POST /auth/signout` | Google device sign-in fallback and sign-out (no auth for the first two) |
 | `GET /projects?includeArchived=true` | project list |
 | `POST /projects`, `PATCH /projects/:id` | create / archive / rename etc. |
 | `GET /projects/:id/tasks` · `POST /tasks` · `PATCH /tasks/:id` · `DELETE /tasks/:id` | task tree (delete cascades to subtasks and removes their note/attachment objects) |

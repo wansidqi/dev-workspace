@@ -5,11 +5,14 @@ import type { DemoData } from './demo'
 
 // REST client for the DevSpace server (`crates/server`, see README.md).
 //
-// Sign-in is Google's device flow brokered by the server: start it, show the
-// user code, open the verification URL, poll until approved; the server then
-// returns a per-device session token used as the bearer for every request.
-// Until sign-in (or a base URL + token) is configured, the app runs on the
-// seeded local store (demo.ts) and never calls the server.
+// Sign-in is Google sign-in brokered by the server. On Android the native
+// Credential Manager picker returns a Google ID token, which the server
+// verifies and exchanges for a per-device session token used as the bearer
+// for every request; elsewhere (or when the server has no Web client
+// configured) the older device flow applies: start it, show the user code,
+// open the verification URL, poll until approved. Until sign-in (or a base
+// URL + token) is configured, the app runs on the seeded local store
+// (demo.ts) and never calls the server.
 //
 // Ids travel as strings (BIGINT precision). Writes are best-effort from the
 // UI's point of view: the local store is updated first, then the request is
@@ -64,7 +67,30 @@ export async function ping(config: ApiConfig): Promise<void> {
   await request<unknown>(config, '/health')
 }
 
-// ---- Google sign-in (device flow, brokered by the server) ----
+// ---- Google sign-in (native Android ID token, brokered by the server) ----
+
+export interface AndroidAuthConfig {
+  webClientId: string
+  nonce: string
+}
+
+/** Native sign-in parameters: Web client ID + one-time nonce. Public route. */
+export async function androidSignInConfig(config: ApiConfig): Promise<AndroidAuthConfig> {
+  return request<AndroidAuthConfig>(config, '/auth/google/android')
+}
+
+/** Exchanges a Credential Manager ID token for a session. Public route.
+ * The ID token travels in the request body over the server connection and
+ * is never logged or stored by this client. */
+export async function googleAndroidSignIn(
+  config: ApiConfig,
+  idToken: string,
+  nonce: string,
+): Promise<AuthSession> {
+  return request<AuthSession>(config, '/auth/google/android', json({ idToken, nonce }))
+}
+
+// ---- Google sign-in (device flow fallback, brokered by the server) ----
 
 export interface AuthUser {
   id: string

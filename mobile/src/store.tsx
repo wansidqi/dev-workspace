@@ -162,7 +162,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     } catch { /* storage unavailable: the session still works in-memory */ }
   }, [])
 
-  // Persist data + settings (never the token) shortly after the last change.
+  // Persist data + settings (including the session token) shortly after the
+  // last change.
   useEffect(() => {
     if (persistTimer.current !== null) clearTimeout(persistTimer.current)
     persistTimer.current = setTimeout(() => {

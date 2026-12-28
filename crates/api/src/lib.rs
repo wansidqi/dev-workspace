@@ -59,6 +59,14 @@ pub struct AuthSession {
     pub account: Account,
 }
 
+/// Android native sign-in parameters from the server: the Web client ID for
+/// Credential Manager and the one-time nonce to embed in the request.
+#[derive(Debug, Clone)]
+pub struct AndroidAuthConfig {
+    pub web_client_id: String,
+    pub nonce: Secret<String>,
+}
+
 /// A started mobile device-flow sign-in: show `user_code` and send the user
 /// to `verification_url`, then poll with [`Client::device_sign_in_poll`].
 #[derive(Debug, Clone)]
@@ -318,6 +326,36 @@ impl Client {
                 "redirectUri": redirect_uri,
                 "codeVerifier": code_verifier,
             })),
+            &[],
+        )?;
+        Ok(AuthSession {
+            token: Zeroizing::new(dto.token),
+            account: Self::account_from_user_dto(&dto.user)?,
+        })
+    }
+
+    /// Starts an Android native sign-in: returns the server's Web client ID
+    /// and a one-time nonce for Credential Manager.
+    pub fn android_sign_in_config(&self) -> Result<AndroidAuthConfig, Error> {
+        let dto: AndroidAuthConfigDto = self.request("GET", "/auth/google/android", None, &[])?;
+        Ok(AndroidAuthConfig {
+            web_client_id: dto.web_client_id,
+            nonce: Zeroizing::new(dto.nonce),
+        })
+    }
+
+    /// Finishes an Android native sign-in: the server verifies the Google ID
+    /// token and returns a session for this device. Neither the token nor
+    /// the nonce is stored by this client beyond the call.
+    pub fn google_android_sign_in(
+        &self,
+        id_token: &Secret<String>,
+        nonce: &Secret<String>,
+    ) -> Result<AuthSession, Error> {
+        let dto: AuthSessionDto = self.request(
+            "POST",
+            "/auth/google/android",
+            Some(json!({ "idToken": id_token.as_str(), "nonce": nonce.as_str() })),
             &[],
         )?;
         Ok(AuthSession {

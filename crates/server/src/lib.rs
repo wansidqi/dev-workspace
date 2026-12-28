@@ -21,11 +21,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use devspace_api::{
     parse_credential_kind, parse_kind, parse_link_status, parse_priority, parse_status,
-    AttachmentDto, AuthSessionDto, CommitLinkDto, CredentialDto, DesktopSignInDto, DevicePollDto,
-    DevicePollRequestDto, DeviceStartDto, IssueLinkDto, NoteDto, NoteHitDto, NoteTextHitDto,
-    PinDto, ProjectDto, RepoDto, RevealDto, RunCommandDto, SearchDto, Secret, TaskDto, TaskHitDto,
-    TimesheetMonthDto, TimesheetRowDto, TimesheetRowFullDto, TimesheetSettingsDto,
-    TimesheetTableDto, UserDto,
+    AndroidAuthConfigDto, AndroidSignInDto, AttachmentDto, AuthSessionDto, CommitLinkDto,
+    CredentialDto, DesktopSignInDto, DevicePollDto, DevicePollRequestDto, DeviceStartDto,
+    IssueLinkDto, NoteDto, NoteHitDto, NoteTextHitDto, PinDto, ProjectDto, RepoDto, RevealDto,
+    RunCommandDto, SearchDto, Secret, TaskDto, TaskHitDto, TimesheetMonthDto, TimesheetRowDto,
+    TimesheetRowFullDto, TimesheetSettingsDto, TimesheetTableDto, UserDto,
 };
 use devspace_core::{
     descendants_of, normalize_tag, sanitize_file_name, Attachment, AttachmentId, CommitLink,
@@ -271,6 +271,8 @@ fn is_public_route(req: &Request) -> bool {
         (req.method.as_str(), req.path.as_str()),
         ("GET", "/health")
             | ("POST", "/auth/google/desktop")
+            | ("GET", "/auth/google/android")
+            | ("POST", "/auth/google/android")
             | ("POST", "/auth/google/device/start")
             | ("POST", "/auth/google/device/poll")
     )
@@ -367,6 +369,39 @@ impl SessionCache {
     }
 }
 
+/// How long an Android sign-in nonce stays redeemable.
+const ANDROID_NONCE_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// One-time nonces for Android native sign-in, kept only as SHA-256 hashes in
+/// memory: the config endpoint issues one, the sign-in endpoint consumes it
+/// exactly once, so an ID token cannot be replayed across sign-in attempts.
+#[derive(Default)]
+pub struct AndroidNonceCache {
+    nonces: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
+}
+
+impl AndroidNonceCache {
+    /// Mints a nonce for one sign-in attempt; only its hash is kept.
+    fn issue(&self) -> String {
+        let nonce = new_session_token();
+        let mut guard = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        guard.retain(|_, issued| now.duration_since(*issued) < ANDROID_NONCE_TTL);
+        guard.insert(hash_token(&nonce), now);
+        nonce
+    }
+
+    /// Whether `nonce` was issued and not yet used (and not expired). A
+    /// presented nonce is consumed whether or not the sign-in then succeeds.
+    fn take(&self, nonce: &str) -> bool {
+        let mut guard = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.remove(&hash_token(nonce)) {
+            Some(issued) => Instant::now().duration_since(issued) < ANDROID_NONCE_TTL,
+            None => false,
+        }
+    }
+}
+
 /// What a handler works with: the caller's user-scoped connection, the account
 /// id it is scoped to, the object store for note bodies and attachments, the
 /// caches, the Google OAuth clients (when configured) and the clock.
@@ -383,6 +418,10 @@ pub struct Context<'a> {
     pub google: Option<&'a GoogleCredentials>,
     /// Device-flow Google OAuth client (mobile sign-in), when configured.
     pub device_google: Option<&'a GoogleCredentials>,
+    /// Web client ID Android native sign-in tokens must be issued to.
+    pub google_web_client_id: Option<&'a str>,
+    /// One-time nonces for Android sign-in; `None` only in direct-call tests.
+    pub android_nonces: Option<&'a AndroidNonceCache>,
 }
 
 /// The whole request pipeline: public health check, bearer-token check, then
@@ -417,6 +456,8 @@ where
                 sessions: None,
                 google: None,
                 device_google: None,
+                google_web_client_id: None,
+                android_nonces: None,
             },
         ),
         Err(e) => {
@@ -434,6 +475,8 @@ pub fn handle(req: &Request, ctx: &Context) -> Response {
         ("GET", ["health"]) => health(),
         ("GET", ["me"]) => me(ctx),
         ("POST", ["auth", "google", "desktop"]) => auth_google_desktop(req, ctx),
+        ("GET", ["auth", "google", "android"]) => auth_android_config(ctx),
+        ("POST", ["auth", "google", "android"]) => auth_android_sign_in(req, ctx),
         ("POST", ["auth", "google", "device", "start"]) => auth_device_start(ctx),
         ("POST", ["auth", "google", "device", "poll"]) => auth_device_poll(req, ctx),
         ("POST", ["auth", "signout"]) => auth_sign_out(req, ctx),
@@ -1218,6 +1261,10 @@ const DEVICE_NOT_CONFIGURED: &str = "Mobile Google sign-in is not configured on 
     add a Google OAuth client of type \"TVs and Limited Input devices\" as \
     google_device_client_id and google_device_client_secret";
 
+const ANDROID_NOT_CONFIGURED: &str = "Native Android Google sign-in is not configured on the \
+    server; add a Web application OAuth client ID as google_web_client_id, and register an \
+    Android OAuth client (package com.devspace.mobile and your signing SHA-1) in Google Cloud";
+
 /// Desktop browser sign-in: exchanges the loopback authorization code with
 /// Google and creates a session for this device.
 fn auth_google_desktop(req: &Request, ctx: &Context) -> Response {
@@ -1338,6 +1385,64 @@ fn auth_device_poll(req: &Request, ctx: &Context) -> Response {
             Response::error(410, "The sign-in code expired; start again")
         }
         Err(e) => google_failure(e),
+    }
+}
+
+/// Android native sign-in, first step: the Web client ID the app passes to
+/// Credential Manager, plus a one-time nonce the issued ID token must carry.
+fn auth_android_config(ctx: &Context) -> Response {
+    let Some(web_client_id) = ctx.google_web_client_id else {
+        return Response::error(409, ANDROID_NOT_CONFIGURED);
+    };
+    let nonce = match ctx.android_nonces {
+        Some(cache) => cache.issue(),
+        None => String::new(),
+    };
+    Response::json(
+        200,
+        &AndroidAuthConfigDto {
+            web_client_id: web_client_id.to_owned(),
+            nonce,
+        },
+    )
+}
+
+/// Android native sign-in, second step: verify the Google ID token from
+/// Credential Manager (signature against Google's keys, audience, expiry,
+/// nonce) and create this device's session.
+fn auth_android_sign_in(req: &Request, ctx: &Context) -> Response {
+    let Some(web_client_id) = ctx.google_web_client_id else {
+        return Response::error(409, ANDROID_NOT_CONFIGURED);
+    };
+    let dto: AndroidSignInDto = match body_json(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let nonce_ok = match ctx.android_nonces {
+        Some(cache) => cache.take(&dto.nonce),
+        None => dto.nonce.is_empty(),
+    };
+    if !nonce_ok {
+        return Response::error(401, "Google sign-in expired; try again");
+    }
+    let google_user =
+        match devspace_google::verify_id_token(&dto.id_token, web_client_id, Some(&dto.nonce)) {
+            Ok(u) => u,
+            Err(e) => return google_failure(e),
+        };
+    let user = match UserRepo::find_or_create(
+        ctx.conn,
+        &google_user.sub,
+        &google_user.email,
+        &google_user.name,
+        ctx.now,
+    ) {
+        Ok(u) => u,
+        Err(e) => return storage_error(e),
+    };
+    match issue_session(ctx.conn, &user, "android", ctx.now, ctx.sessions) {
+        Ok(session) => Response::json(200, &session),
+        Err(r) => r,
     }
 }
 
@@ -2367,6 +2472,7 @@ struct Shared {
     pool: std::sync::Mutex<Vec<Connection>>,
     vault: VaultCache,
     sessions: SessionCache,
+    android_nonces: AndroidNonceCache,
 }
 
 /// A request's authenticated identity.
@@ -2460,6 +2566,7 @@ pub fn serve_on(
         pool: std::sync::Mutex::new(Vec::new()),
         vault: VaultCache::default(),
         sessions: SessionCache::default(),
+        android_nonces: AndroidNonceCache::default(),
     });
     // Warm one connection so the first request does not pay the handshake.
     if let Ok(conn) = shared.storage.connect() {
@@ -2507,6 +2614,8 @@ fn request_context<'a>(shared: &'a Shared, conn: &'a Connection, user_id: i64) -
         sessions: Some(&shared.sessions),
         google: shared.storage.google.as_ref(),
         device_google: shared.storage.device_google.as_ref(),
+        google_web_client_id: shared.storage.google_web_client_id.as_deref(),
+        android_nonces: Some(&shared.android_nonces),
     }
 }
 
@@ -2688,6 +2797,8 @@ mod tests {
             sessions: None,
             google: None,
             device_google: None,
+            google_web_client_id: None,
+            android_nonces: None,
         }
     }
 
@@ -3584,6 +3695,12 @@ mod tests {
         );
         assert_eq!(
             http(addr, "POST", "/auth/google/desktop", None, "{}").0,
+            409
+        );
+        // Native Android sign-in is likewise not configured in scratch storage.
+        assert_eq!(http(addr, "GET", "/auth/google/android", None, "").0, 409);
+        assert_eq!(
+            http(addr, "POST", "/auth/google/android", None, "{}").0,
             409
         );
 

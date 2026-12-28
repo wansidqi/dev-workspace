@@ -150,6 +150,31 @@ pub fn load_device_google_credentials(root: &Path) -> Option<GoogleCredentials> 
     read_google_client(&env, &text, &GOOGLE_DEVICE_KEYS)
 }
 
+/// The Web application OAuth client ID Android native sign-in uses as the
+/// ID-token audience (`google_web_client_id` in `.env` / `storage.txt`, the
+/// `GOOGLE_WEB_CLIENT_ID` environment variable, or the keychain account of
+/// the same name). Only the public ID is needed: verification checks the
+/// token signature against Google's keys, never a secret. The matching
+/// Android OAuth client (package name + signing SHA-1) is registered in
+/// Google Cloud for Play services to mint tokens; its ID is not configured.
+fn read_google_web_client_id(env: &str, text: &str) -> Option<String> {
+    lookup(env, "google_web_client_id")
+        .or_else(|| {
+            std::env::var("GOOGLE_WEB_CLIENT_ID")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| lookup(text, "google_web_client_id"))
+        .or_else(|| optional_secret("google_web_client_id").map(|s| s.as_str().to_owned()))
+}
+
+/// The Web application OAuth client ID for Android native sign-in; see
+/// [`read_google_web_client_id`] for where it is read from.
+pub fn load_google_web_client_id(root: &Path) -> Option<String> {
+    let (text, env) = read_config_files(root).ok()?;
+    read_google_web_client_id(&env, &text)
+}
+
 impl HttpConfig {
     /// Reads the server/client settings from `root`. `api_user` and
     /// `api_token` are optional (Google sign-in is the normal path); a static
@@ -197,6 +222,9 @@ pub struct Storage {
     pub google: Option<GoogleCredentials>,
     /// Google OAuth device-flow client (mobile sign-in), when configured.
     pub device_google: Option<GoogleCredentials>,
+    /// Web application OAuth client ID: the audience Android native sign-in
+    /// ID tokens are issued to, when configured.
+    pub google_web_client_id: Option<String>,
 }
 
 /// A Google OAuth desktop-app client: its public id and client secret.
@@ -328,12 +356,14 @@ impl Storage {
         };
         let google = read_google_client(&env, &text, &GOOGLE_DESKTOP_KEYS);
         let device_google = read_google_client(&env, &text, &GOOGLE_DEVICE_KEYS);
+        let google_web_client_id = read_google_web_client_id(&env, &text);
         Ok(Self {
             mysql,
             objects,
             machine_id: machine_id(root)?,
             google,
             device_google,
+            google_web_client_id,
         })
     }
 
@@ -519,6 +549,7 @@ pub fn scratch_storage() -> (Storage, i64, ScratchDatabase) {
         machine_id: "test-machine".to_owned(),
         google: None,
         device_google: None,
+        google_web_client_id: None,
     };
     (storage, user.id, guard)
 }

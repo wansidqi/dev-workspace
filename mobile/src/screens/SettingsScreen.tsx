@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Text, View } from 'nitro-ui-renderer'
 import { Linking } from 'nitro-links'
+import { GoogleAuth } from 'app-googleauth'
 import { useStore } from '../store'
 import { useTheme } from '../theme'
 import type { ThemeMode } from '../theme'
@@ -46,8 +47,59 @@ export function SettingsScreen() {
     }).finally(() => setConnectingToken(false))
   }
 
-  /** Starts Google's device flow on the server, opens the verification page
-   * and polls until the user approves or it expires. */
+  /** Native Android sign-in: the system account picker returns a Google ID
+   * token for the server's Web client ID; the server verifies it and
+   * returns this device's session. Returns false when native sign-in is not
+   * available here (unsupported platform or the server has no Web client
+   * configured), so the caller can fall back to the device flow. */
+  const tryNativeSignIn = async (cfg: api.ApiConfig): Promise<boolean> => {
+    let config: api.AndroidAuthConfig
+    let idToken: string
+    try {
+      config = await api.androidSignInConfig(cfg)
+      idToken = await GoogleAuth.signIn(config.webClientId, config.nonce)
+    } catch (e) {
+      const message = e instanceof Error ? e.message : ''
+      if (/not supported|not configured/i.test(message)) return false
+      throw e
+    }
+    const session = await api.googleAndroidSignIn(cfg, idToken, config.nonce)
+    await actions.connect({ baseUrl: baseUrl(), token: session.token })
+    return true
+  }
+
+  /** Google's device flow on the server: opens the verification page and
+   * polls until the user approves or it expires. Used where native sign-in
+   * is unavailable. */
+  const deviceSignIn = async (cfg: api.ApiConfig, epoch: number) => {
+    const start = await api.deviceSignInStart(cfg)
+    if (epoch !== pollEpoch.current) return
+    setDevice({ deviceCode: start.deviceCode, userCode: start.userCode, verificationUrl: start.verificationUrl })
+    try {
+      await Linking.openURL(start.verificationUrl)
+    } catch {
+      // The user can type the URL shown on screen into their browser.
+    }
+    let intervalMs = Math.max(1, start.interval) * 1000
+    const deadline = Date.now() + Math.max(60, start.expiresIn) * 1000
+    while (epoch === pollEpoch.current && Date.now() < deadline) {
+      await sleep(intervalMs)
+      if (epoch !== pollEpoch.current) return
+      const poll = await api.deviceSignInPoll(cfg, start.deviceCode)
+      if (poll.status === 'ok') {
+        if (epoch !== pollEpoch.current) return
+        setDevice(null)
+        await actions.connect({ baseUrl: baseUrl(), token: poll.token })
+        return
+      }
+      if (poll.status === 'slow_down') intervalMs += 5000
+    }
+    if (epoch === pollEpoch.current) {
+      setDevice(null)
+      setSignInError('The sign-in code expired. Tap Sign in with Google to try again.')
+    }
+  }
+
   const signInWithGoogle = async () => {
     if (signingIn || baseUrl() === '') return
     setSignInError(null)
@@ -55,37 +107,9 @@ export function SettingsScreen() {
     const epoch = ++pollEpoch.current
     const cfg = { baseUrl: baseUrl(), token: null }
     try {
-      const start = await api.deviceSignInStart(cfg)
+      if (await tryNativeSignIn(cfg)) return
       if (epoch !== pollEpoch.current) return
-      setDevice({ deviceCode: start.deviceCode, userCode: start.userCode, verificationUrl: start.verificationUrl })
-      try {
-        await Linking.openURL(start.verificationUrl)
-      } catch {
-        // The user can type the URL shown on screen into their browser.
-      }
-      let intervalMs = Math.max(1, start.interval) * 1000
-      const deadline = Date.now() + Math.max(60, start.expiresIn) * 1000
-      while (epoch === pollEpoch.current && Date.now() < deadline) {
-        await sleep(intervalMs)
-        if (epoch !== pollEpoch.current) return
-        try {
-          const poll = await api.deviceSignInPoll(cfg, start.deviceCode)
-          if (poll.status === 'ok') {
-            if (epoch !== pollEpoch.current) return
-            setDevice(null)
-            await actions.connect({ baseUrl: baseUrl(), token: poll.token })
-            return
-          }
-          if (poll.status === 'slow_down') intervalMs += 5000
-        } catch (e) {
-          // Denied, expired or a network error ends this attempt.
-          throw e
-        }
-      }
-      if (epoch === pollEpoch.current) {
-        setDevice(null)
-        setSignInError('The sign-in code expired. Tap Sign in with Google to try again.')
-      }
+      await deviceSignIn(cfg, epoch)
     } catch (e) {
       if (epoch !== pollEpoch.current) return
       setDevice(null)
@@ -107,6 +131,9 @@ export function SettingsScreen() {
     setDevice(null)
     setSigningIn(false)
     setSignInError(null)
+    // Forget the account in the system picker too (best effort; unsupported
+    // platforms simply skip this).
+    GoogleAuth.signOut().catch(() => undefined)
     void actions.signOut()
   }
 
@@ -165,9 +192,10 @@ export function SettingsScreen() {
               />
               {signInError !== null && <Text fontSize={13} color={t.danger}>{signInError}</Text>}
               <Text fontSize={12} color={t.textMuted}>
-                Uses Google's device sign-in: you approve a short code in your browser and the server
-                gives this phone its own session token. The token is kept on the phone so you stay
-                signed in; Sign out revokes it.
+                On Android this opens Google's account picker and the server turns it into this
+                phone's own session token; on other platforms it approves a short code in your
+                browser instead. The session is kept on the phone so you stay signed in; Sign out
+                revokes it.
               </Text>
               <TextField
                 key={`token-${settings.baseUrl}`}
