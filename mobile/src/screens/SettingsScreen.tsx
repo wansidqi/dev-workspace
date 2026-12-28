@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Text, View } from 'nitro-ui-renderer'
 import { Linking } from 'nitro-links'
-import { GoogleAuth } from 'app-googleauth'
+import { GoogleSignIn, isSignInSuccess } from 'nitro-google-signin'
 import { useStore } from '../store'
 import { useTheme } from '../theme'
 import type { ThemeMode } from '../theme'
@@ -47,23 +47,31 @@ export function SettingsScreen() {
     }).finally(() => setConnectingToken(false))
   }
 
-  /** Native Android sign-in: the system account picker returns a Google ID
-   * token for the server's Web client ID; the server verifies it and
-   * returns this device's session. Returns false when native sign-in is not
-   * available here (unsupported platform or the server has no Web client
-   * configured), so the caller can fall back to the device flow. */
+  /** Native sign-in with nitro-google-signin (Credential Manager on Android):
+   * the system account picker returns a Google ID token for the server's Web
+   * client ID carrying the one-time nonce; the server verifies it and returns
+   * this device's session. Returns false when native sign-in is unavailable
+   * (unsupported platform or the server has no Web client configured), so the
+   * caller can fall back to the device flow. */
   const tryNativeSignIn = async (cfg: api.ApiConfig): Promise<boolean> => {
     let config: api.AndroidAuthConfig
-    let idToken: string
     try {
       config = await api.androidSignInConfig(cfg)
-      idToken = await GoogleAuth.signIn(config.webClientId, config.nonce)
+      GoogleSignIn.configure({ webClientId: config.webClientId, nonce: config.nonce })
     } catch (e) {
       const message = e instanceof Error ? e.message : ''
       if (/not supported|not configured/i.test(message)) return false
       throw e
     }
-    const session = await api.googleAndroidSignIn(cfg, idToken, config.nonce)
+    const result = await GoogleSignIn.presentExplicitSignIn()
+    if (!isSignInSuccess(result) || result.session.idToken === undefined) {
+      throw new Error('Google sign-in was cancelled')
+    }
+    const session = await api.googleAndroidSignIn(
+      cfg,
+      result.session.idToken,
+      config.nonce,
+    )
     await actions.connect({ baseUrl: baseUrl(), token: session.token })
     return true
   }
@@ -133,7 +141,7 @@ export function SettingsScreen() {
     setSignInError(null)
     // Forget the account in the system picker too (best effort; unsupported
     // platforms simply skip this).
-    GoogleAuth.signOut().catch(() => undefined)
+    GoogleSignIn.signOut().catch(() => undefined)
     void actions.signOut()
   }
 

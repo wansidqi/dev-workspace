@@ -35,10 +35,13 @@ descriptions, search. "Reset demo data" in Settings restores the sample.
 and tap **Sign in with Google**: on Android the native Credential Manager
 picker returns a Google ID token and the server verifies it (signature,
 audience and a one-time nonce) and returns a per-device session token stored
-in MMKV so the phone stays signed in until Sign out, which revokes it. Where
-native sign-in is unavailable (other platforms, or a server without a Web
-client configured) the app falls back to Google's device flow brokered by
-the server (a short code at `google.com/device`). The server is `crates/server`
+in MMKV so the phone stays signed in until Sign out, which revokes it. Native
+sign-in uses `nitro-google-signin` (Credential Manager on Android, Google
+Sign-In SDK on iOS); the server verifies the ID token locally against
+Google's keys, audience and a one-time nonce. Where native sign-in is
+unavailable (a server without a Web client configured) the app falls back
+to Google's device flow brokered by the server (a short code at
+`google.com/device`). The server is `crates/server`
 (`cargo run -p devspace-server`), which exposes the same MySQL 8 database and
 object storage the desktop app uses — see "Running the server" below.
 A static fallback token can still be pasted in Settings if the server has
