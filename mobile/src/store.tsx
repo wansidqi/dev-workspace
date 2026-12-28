@@ -2,20 +2,18 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from 'react'
 import { MMKV } from 'nitro-mmkv'
 import type {
-  CredentialMeta, Id, Note, Project, Task,
+  CredentialMeta, Id, Note, Project, Task, WorkspaceData,
 } from './domain'
-import { descendantIds, newId, normalizeTags, nowSeconds } from './domain'
-import { seedDemoData } from './demo'
-import type { DemoData } from './demo'
+import { descendantIds, emptyWorkspace, newId, normalizeTags, nowSeconds } from './domain'
 import * as api from './api'
 import type { ThemeMode } from './theme'
 
-// Local-first store. One state tree holds the whole workspace cache; in demo
-// mode it is the only store, in API mode it is a cache in front of the server.
-// Persisted to MMKV as JSON (unencrypted — app-scoped cache/settings). The
+// Store of the signed-in workspace, cached in MMKV for offline reading and
+// writing back to the server (unencrypted — app-scoped cache/settings). The
 // bearer token is the device's revocable Google sign-in session; it is stored
 // here so the phone stays signed in until Sign out, never a Google password.
-// Secret vault values are never stored on the device.
+// Secret vault values are never stored on the device. The app shows only the
+// sign-in screen until a session is active, so no demo content is ever used.
 
 export interface Settings {
   baseUrl: string
@@ -26,7 +24,7 @@ export interface Settings {
   connected: boolean
 }
 
-export interface WorkspaceState extends DemoData {
+export interface WorkspaceState extends WorkspaceData {
   settings: Settings
   /** Last sync/API error, shown in Settings. */
   syncError: string | null
@@ -87,12 +85,12 @@ function loadInitial(): WorkspaceState {
     if (raw !== undefined) settings = { ...defaults, ...(JSON.parse(raw) as Partial<Settings>), connected: false }
   } catch { /* keep defaults */ }
 
-  let data: DemoData
+  let data: WorkspaceData
   try {
     const raw = kv().get(DATA_KEY)
-    data = raw !== undefined ? (JSON.parse(raw) as DemoData) : seedDemoData()
+    data = raw !== undefined ? (JSON.parse(raw) as WorkspaceData) : emptyWorkspace()
   } catch {
-    data = seedDemoData()
+    data = emptyWorkspace()
   }
   return { ...data, settings, syncError: null, syncing: false }
 }
@@ -100,14 +98,10 @@ function loadInitial(): WorkspaceState {
 export interface StoreActions {
   setThemeMode(mode: ThemeMode): void
   setReduceTransparency(value: boolean): void
-  setBaseUrl(url: string): void
-  setToken(token: string | null): void
   connect(overrides?: { baseUrl: string; token: string | null }): Promise<void>
-  disconnect(): void
   /** Revokes the session on the server (best effort), forgets the token and
-   * returns to the demo workspace. */
+   * clears the cached workspace so the sign-in screen comes back. */
   signOut(): Promise<void>
-  resetDemoData(): void
 
   createProject(name: string, description: string): Project
   setProjectArchived(id: Id, archived: boolean): void
@@ -262,15 +256,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const actions = useMemo<StoreActions>(() => ({
     setThemeMode: (mode) => mutate((s) => ({ settings: { ...s.settings, themeMode: mode } })),
     setReduceTransparency: (value) => mutate((s) => ({ settings: { ...s.settings, reduceTransparency: value } })),
-    setBaseUrl: (url) => {
-      invalidateHydration()
-      mutate((s) => ({ syncing: false, settings: { ...s.settings, baseUrl: url, connected: false } }))
-    },
-    setToken: (token) => {
-      invalidateHydration()
-      mutate((s) => ({ syncing: false, settings: { ...s.settings, token } }))
-    },
-
     connect: async (overrides) => {
       // Settings passes fresh field values: setState has not landed yet when
       // this runs, so reading stateRef here would use the previous URL/token.
@@ -304,10 +289,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }))
       }
     },
-    disconnect: () => {
-      invalidateHydration()
-      mutate((s) => ({ syncing: false, settings: { ...s.settings, connected: false, token: null } }))
-    },
     signOut: async () => {
       const { settings } = stateRef.current
       if (settings.token !== null && settings.baseUrl !== '') {
@@ -320,21 +301,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       invalidateHydration()
       kv().remove(DATA_KEY)
       mutate((s) => ({
-        ...seedDemoData(),
+        ...emptyWorkspace(),
         syncing: false,
         syncError: null,
         // Keep the server URL so signing in again is one tap.
         settings: { ...s.settings, connected: false, token: null },
-      }))
-    },
-    resetDemoData: () => {
-      invalidateHydration()
-      kv().remove(DATA_KEY)
-      mutate((s) => ({
-        ...seedDemoData(),
-        syncing: false,
-        settings: { ...s.settings, connected: false },
-        syncError: null,
       }))
     },
 

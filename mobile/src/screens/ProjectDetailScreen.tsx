@@ -263,9 +263,7 @@ export function ProjectDetailScreen({ navigation, route }: {
                     {risky && <Text fontSize={12} color={t.warning}>Executable/script: never auto-opened on mobile. Open on desktop.</Text>}
                     {expanded && !risky && (
                       <Text fontSize={12} color={t.textSecondary}>
-                        {state.settings.connected
-                          ? 'Tap again to close. File delivery goes through your DevSpace server.'
-                          : 'In demo mode files stay on the desktop bucket; connect a server to fetch them.'}
+                        Tap again to close. File delivery goes through your DevSpace server.
                       </Text>
                     )}
                   </View>

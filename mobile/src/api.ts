@@ -1,7 +1,7 @@
 import type {
   Attachment, CommitLink, CredentialMeta, Note, Project, Repo, Task, TimesheetRow,
+  WorkspaceData,
 } from './domain'
-import type { DemoData } from './demo'
 
 // REST client for the DevSpace server (`crates/server`, see README.md).
 //
@@ -10,9 +10,8 @@ import type { DemoData } from './demo'
 // verifies and exchanges for a per-device session token used as the bearer
 // for every request; elsewhere (or when the server has no Web client
 // configured) the older device flow applies: start it, show the user code,
-// open the verification URL, poll until approved. Until sign-in (or a base
-// URL + token) is configured, the app runs on the seeded local store
-// (demo.ts) and never calls the server.
+// open the verification URL, poll until approved. No requests are sent
+// before sign-in.
 //
 // Ids travel as strings (BIGINT precision). Writes are best-effort from the
 // UI's point of view: the local store is updated first, then the request is
@@ -131,7 +130,7 @@ export async function signOut(config: ApiConfig): Promise<void> {
   await request<unknown>(config, '/auth/signout', json({}))
 }
 
-export async function loadAll(config: ApiConfig): Promise<DemoData> {
+export async function loadAll(config: ApiConfig): Promise<WorkspaceData> {
   const projects = await request<Project[]>(config, '/projects?includeArchived=true')
   const perProject = await Promise.all(projects.map(async (p) => {
     const [tasks, notes, repos, attachments, credentials, timesheetRows] = await Promise.all([
@@ -147,8 +146,8 @@ export async function loadAll(config: ApiConfig): Promise<DemoData> {
     return { tasks, notes, repos, attachments, credentials, timesheetRows }
   }))
   const commitLinks = await request<CommitLink[]>(config, '/commit-links')
-  const merge = <K extends keyof DemoData>(key: K): DemoData[K] =>
-    perProject.flatMap((x) => x[key as 'tasks']) as DemoData[K]
+  const merge = <K extends keyof WorkspaceData>(key: K): WorkspaceData[K] =>
+    perProject.flatMap((x) => x[key as 'tasks']) as WorkspaceData[K]
   return {
     projects,
     tasks: merge('tasks'),

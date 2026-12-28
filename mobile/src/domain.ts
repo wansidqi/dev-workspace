@@ -79,7 +79,7 @@ export interface Note {
   updatedAt: number
   /** Local-only hydration flag (never sent to the server). False when the note
    * came from `GET /projects/:id/notes?bodies=false` and `body` has not been
-   * fetched yet; undefined counts as loaded (demo notes, older persisted data). */
+   * fetched yet; undefined counts as loaded (older cached data, local edits). */
   bodyLoaded?: boolean
 }
 
@@ -302,4 +302,30 @@ export function descendantIds(tasks: Task[], root: Id): Id[] {
 
 export function childCount(tasks: Task[], id: Id): number {
   return tasks.filter((t) => t.parentId === id).length
+}
+
+/** The workspace data tree mirrored from the server (no local demo content). */
+export interface WorkspaceData {
+  projects: Project[]
+  tasks: Task[]
+  notes: Note[]
+  repos: Repo[]
+  attachments: Attachment[]
+  credentials: CredentialMeta[]
+  commitLinks: CommitLink[]
+  timesheetRows: TimesheetRow[]
+}
+
+/** Used only before the first successful sign-in; the workspace is hidden then. */
+export function emptyWorkspace(): WorkspaceData {
+  return {
+    projects: [],
+    tasks: [],
+    notes: [],
+    repos: [],
+    attachments: [],
+    credentials: [],
+    commitLinks: [],
+    timesheetRows: [],
+  }
 }

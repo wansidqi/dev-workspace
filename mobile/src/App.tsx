@@ -10,6 +10,7 @@ import { FocusScreen } from './screens/FocusScreen'
 import { SearchScreen } from './screens/SearchScreen'
 import { VaultScreen } from './screens/VaultScreen'
 import { SettingsScreen } from './screens/SettingsScreen'
+import { SignInScreen } from './screens/SignInScreen'
 import { ProjectDetailScreen } from './screens/ProjectDetailScreen'
 import { TaskDetailScreen } from './screens/TaskDetailScreen'
 import { NoteScreen } from './screens/NoteScreen'
@@ -100,9 +101,14 @@ function ThemedApp() {
   const scheme = useColorScheme()
   const theme = resolveTheme(state.settings.themeMode, scheme !== 'light', state.settings.reduceTransparency)
 
+  const signedIn =
+    state.settings.connected &&
+    state.settings.token !== null &&
+    state.settings.baseUrl !== ''
+
   return (
     <ThemeContext.Provider value={theme}>
-      <NavigationContainer>
+      {!signedIn ? <SignInScreen /> : <NavigationContainer>
         <Stack.Navigator initialRouteName="Main">
           <Stack.Screen name="Main" component={MainHost} options={{ title: 'DevSpace', headerShown: false }} />
           <Stack.Screen name="ProjectDetail" component={ProjectDetailScreen} options={{ title: 'Project' }} />
@@ -110,7 +116,7 @@ function ThemedApp() {
           <Stack.Screen name="NoteDetail" component={NoteScreen} options={{ title: 'Note' }} />
           <Stack.Screen name="CredentialDetail" component={CredentialDetailScreen} options={{ title: 'Credential' }} />
         </Stack.Navigator>
-      </NavigationContainer>
+      </NavigationContainer>}
     </ThemeContext.Provider>
   )
 }

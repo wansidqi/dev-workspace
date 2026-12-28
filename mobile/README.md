@@ -24,28 +24,23 @@ App identity: display name **DevSpace**, Android applicationId and iOS bundle
 id `com.devspace.mobile` (change signing/bundle settings in `android/` and
 `ios/` before publishing — those folders are yours, per NitroUI's model).
 
-## Two modes
+## Sign-in and data
 
-**Demo / local mode (default).** With no server URL configured the app runs
-on a seeded workspace stored on-device in MMKV (`src/demo.ts`, `src/store.tsx`).
-Everything works offline: create projects/tasks/notes, cycle statuses, edit
-descriptions, search. "Reset demo data" in Settings restores the sample.
-
-**Connected mode.** Enter the server base URL in Settings → Server & sign-in
-and tap **Sign in with Google**: on Android the native Credential Manager
-picker returns a Google ID token and the server verifies it (signature,
-audience and a one-time nonce) and returns a per-device session token stored
-in MMKV so the phone stays signed in until Sign out, which revokes it. Native
-sign-in uses `nitro-google-signin` (Credential Manager on Android, Google
-Sign-In SDK on iOS); the server verifies the ID token locally against
-Google's keys, audience and a one-time nonce. Where native sign-in is
-unavailable (a server without a Web client configured) the app falls back
-to Google's device flow brokered by the server (a short code at
-`google.com/device`). The server is `crates/server`
+The app opens on the **Sign in to DevSpace** screen (`src/screens/SignInScreen.tsx`):
+there is no demo data. Enter the server base URL and tap **Sign in with
+Google**; the workspace appears only after sign-in succeeds. On Android the
+native Credential Manager picker returns a Google ID token and the server
+verifies it (signature, audience and a one-time nonce) and returns a
+per-device session token stored in MMKV so the phone stays signed in until
+Sign out, which revokes it and clears the cached workspace. Native sign-in
+uses `nitro-google-signin` (Credential Manager on Android, Google Sign-In SDK
+on iOS); where native sign-in is unavailable (a server without a Web client
+configured) the app falls back to Google's device flow brokered by the
+server (a short code at `google.com/device`). The server is `crates/server`
 (`cargo run -p devspace-server`), which exposes the same MySQL 8 database and
 object storage the desktop app uses — see "Running the server" below.
-A static fallback token can still be pasted in Settings if the server has
-`api_token` configured. Connecting fetches
+A static fallback token can still be pasted on the sign-in screen if the
+server has `api_token` configured. Connecting fetches
 workspace metadata first (notes come without bodies, so it is fast), then
 hydrates note bodies a few at a time in the background; opening a note whose
 body is not loaded yet fetches just that note and shows "Loading note…" until
@@ -175,15 +170,15 @@ desktop app and are labelled as such in the UI. The mobile `Repos` and
 
 ```
 src/
-  App.tsx        root stack + custom tab bar (Projects/Focus/Search/Vault/Settings)
-  store.tsx      local-first store (MMKV-persisted with debounced writes, demo seed, API cache, note-body hydration)
+  App.tsx        sign-in gate + root stack / custom tab bar (Projects/Focus/Search/Vault/Settings)
+  store.tsx      store (MMKV-persisted with debounced writes, API cache, note-body hydration)
   api.ts         sync API client (contract above)
   domain.ts      types + rules mirrored from crates/core (tags, risky files, trees)
   theme.ts       GlassTheme tokens (dark first, light, reduced transparency)
   markdown.tsx   note preview renderer (headings, checklists, code, tables)
   ui.tsx         primitives: Pressable/Button/Chip/Segmented/Card/TextField
-  screens/       Projects, ProjectDetail, TaskDetail, Note, Focus, Search,
-                 Vault, CredentialDetail, Settings
+  screens/       SignIn, Projects, ProjectDetail, TaskDetail, Note, Focus,
+                 Search, Vault, CredentialDetail, Settings
 android/ ios/    native projects created by create-nitro-ui (SDK 0.8.0)
 ```
 
