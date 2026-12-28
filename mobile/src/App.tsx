@@ -1,10 +1,10 @@
 import { useState } from 'react'
-import { Platform } from 'nitro-ui-core'
 import { createStackNavigator, NavigationContainer } from 'nitro-ui-navigation'
-import { Image, Text, View, useColorScheme, useSafeAreaInsets } from 'nitro-ui-renderer'
+import { Text, View, useColorScheme, useSafeAreaInsets } from 'nitro-ui-renderer'
 import { StoreProvider, useStore } from './store'
-import { ThemeContext, resolveTheme, useTheme } from './theme'
-import { Pressable } from './ui'
+import { FS, ThemeContext, opacity, resolveTheme, useTheme } from './theme'
+import { AppIcon, Pressable, T } from './ui'
+import type { IconName } from './ui'
 import { ProjectsScreen } from './screens/ProjectsScreen'
 import { FocusScreen } from './screens/FocusScreen'
 import { SearchScreen } from './screens/SearchScreen'
@@ -34,41 +34,40 @@ function TabBar({ active, onSelect, focusBadge }: {
   const insets = useSafeAreaInsets()
   const colors = useTheme()
   const bottomInset = insets.bottom
-  const item = (id: TabId, label: string, icon: React.ReactNode, badge?: number) => (
-    <Pressable key={id} onPress={() => onSelect(id)} layout={{ flex: 1, alignItems: 'center', paddingVertical: 8, gap: 3 }}>
-      <View layout={{ width: 32, height: 24, alignItems: 'center', justifyContent: 'center' }}>
-        {icon}
-        {badge !== undefined && badge > 0 && (
-          <View
-            layout={{ position: 'absolute', top: -4, right: -2, minWidth: 16, height: 16, paddingHorizontal: 4, alignItems: 'center', justifyContent: 'center' }}
-            style={{ background: colors.danger, cornerRadius: 8 }}
-          >
-            <Text fontSize={10} fontWeight="bold" color="#ffffffff" numberOfLines={1} iosRenderer="core-text">{String(badge)}</Text>
-          </View>
-        )}
-      </View>
-      <Text fontSize={11} fontWeight={active === id ? 'semibold' : 'regular'} color={active === id ? colors.accent : colors.textMuted} textAlign="center" layout={{ width: 72 }} numberOfLines={1} iosRenderer="core-text">{label}</Text>
-    </Pressable>
-  )
+  const item = (id: TabId, label: string, icon: IconName, badge?: number) => {
+    const selected = active === id
+    return (
+      <Pressable
+        key={id}
+        onPress={() => onSelect(id)}
+        layout={{ flex: 1, minHeight: 56, alignItems: 'center', justifyContent: 'center', gap: 4 }}
+        style={{ background: selected ? opacity(colors.accent, 0.10) : 'transparent' }}
+      >
+        {selected && <View layout={{ position: 'absolute', top: 0, left: 16, right: 16, height: 2 }} style={{ background: colors.accent }} />}
+        <View layout={{ width: 26, height: 24, alignItems: 'center', justifyContent: 'center' }}>
+          <AppIcon name={icon} size={22} color={selected ? colors.accent : colors.textMuted} />
+          {badge !== undefined && badge > 0 && (
+            <View
+              layout={{ position: 'absolute', top: -4, right: -8, minWidth: 16, height: 16, paddingHorizontal: 4, alignItems: 'center', justifyContent: 'center' }}
+              style={{ background: colors.danger, cornerRadius: 8 }}
+            >
+              <Text fontSize={FS.micro} fontWeight="semibold" color="#ffffffff" numberOfLines={1} iosRenderer="core-text">{String(badge)}</Text>
+            </View>
+          )}
+        </View>
+        <T step="micro" weight={selected ? 'semibold' : 'regular'} color={selected ? colors.accent : colors.textMuted} lines={1}>{label}</T>
+      </Pressable>
+    )
+  }
   return (
     <View style={{ background: colors.surface }}>
       <View layout={{ height: 1 }} style={{ background: colors.borderLight }} />
-      <View layout={{ flexDirection: 'row', paddingTop: 6, paddingBottom: bottomInset + 6 }}>
-      {item('projects', 'Projects', (
-        <Image image={Platform.select({ ios: { sfSymbol: 'folder' }, android: { materialSymbol: 'folder' } })} resizeMode="contain" layout={{ width: 24, height: 24 }} style={{ tintColor: active === 'projects' ? colors.accent : colors.textMuted }} />
-      ))}
-      {item('focus', 'Focus', (
-        <Image image={Platform.select({ ios: { sfSymbol: 'checklist' }, android: { materialSymbol: 'check_circle' } })} resizeMode="contain" layout={{ width: 24, height: 24 }} style={{ tintColor: active === 'focus' ? colors.accent : colors.textMuted }} />
-      ), focusBadge)}
-      {item('search', 'Search', (
-        <Image image={Platform.select({ ios: { sfSymbol: 'magnifyingglass' }, android: { materialSymbol: 'search' } })} resizeMode="contain" layout={{ width: 24, height: 24 }} style={{ tintColor: active === 'search' ? colors.accent : colors.textMuted }} />
-      ))}
-      {item('vault', 'Vault', (
-        <Image image={Platform.select({ ios: { sfSymbol: 'lock' }, android: { materialSymbol: 'lock' } })} resizeMode="contain" layout={{ width: 24, height: 24 }} style={{ tintColor: active === 'vault' ? colors.accent : colors.textMuted }} />
-      ))}
-      {item('settings', 'Settings', (
-        <Image image={Platform.select({ ios: { sfSymbol: 'gearshape' }, android: { materialSymbol: 'settings' } })} resizeMode="contain" layout={{ width: 24, height: 24 }} style={{ tintColor: active === 'settings' ? colors.accent : colors.textMuted }} />
-      ))}
+      <View layout={{ flexDirection: 'row', paddingBottom: bottomInset }}>
+        {item('projects', 'Projects', 'folder')}
+        {item('focus', 'Focus', 'checklist', focusBadge)}
+        {item('search', 'Search', 'search')}
+        {item('vault', 'Vault', 'lock')}
+        {item('settings', 'Settings', 'settings')}
       </View>
     </View>
   )

@@ -1,7 +1,7 @@
-import { Text, View } from 'nitro-ui-renderer'
+import { View } from 'nitro-ui-renderer'
 import { useStore } from '../store'
-import { useTheme } from '../theme'
-import { Card, EmptyState, Pressable, Screen, SectionTitle, StatusDot } from '../ui'
+import { SPACE, useTheme } from '../theme'
+import { Chip, EmptyState, ListGroup, ListRow, PageHeader, Screen, Section, StatusButton, T } from '../ui'
 import type { RootNavigation } from '../nav'
 import type { Task } from '../domain'
 import { formatDue, isOverdue, priorityLabel } from '../domain'
@@ -12,34 +12,6 @@ function byUrgency(a: Task, b: Task): number {
   const rank = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
   if (rank !== 0) return rank
   return (a.dueAt ?? Number.MAX_SAFE_INTEGER) - (b.dueAt ?? Number.MAX_SAFE_INTEGER)
-}
-
-function TaskRow({ task, projectName, onOpen, onCycle }: {
-  task: Task
-  projectName: string
-  onOpen: () => void
-  onCycle: () => void
-}) {
-  const t = useTheme()
-  const overdue = isOverdue(task)
-  return (
-    <Pressable onPress={onOpen}>
-      <View layout={{ flexDirection: 'row', gap: 12, paddingVertical: 11, alignItems: 'flex-start' }}>
-        <Pressable onPress={onCycle} layout={{ paddingTop: 4 }}>
-          <StatusDot status={task.status} />
-        </Pressable>
-        <View layout={{ flex: 1, gap: 2 }}>
-          <Text fontSize={15} fontWeight="medium" color={t.textPrimary} numberOfLines={2}>{task.title}</Text>
-          <Text fontSize={12} color={overdue ? t.danger : t.textMuted} numberOfLines={1} iosRenderer="core-text">
-            {`${projectName} · ${priorityLabel(task.priority)} · ${formatDue(task.dueAt)}`}
-          </Text>
-        </View>
-        {task.issueNumber !== null && (
-          <Text fontSize={12} color={t.accent} numberOfLines={1} iosRenderer="core-text">{`#${task.issueNumber}`}</Text>
-        )}
-      </View>
-    </Pressable>
-  )
 }
 
 export function FocusScreen({ navigation }: { navigation: RootNavigation }) {
@@ -57,30 +29,42 @@ export function FocusScreen({ navigation }: { navigation: RootNavigation }) {
   const rest = open.filter((task) => !overdue.includes(task) && !dueSoon.includes(task) && !blocked.includes(task)).sort(byUrgency)
 
   const section = (title: string, tasks: Task[]) => tasks.length > 0 && (
-    <View key={title}>
-      <SectionTitle title={title} />
-      <Card>
-        {tasks.map((task, i) => (
-          <View key={task.id}>
-            {i > 0 && <View layout={{ height: 1 }} style={{ background: t.borderSubtle }} />}
-            <TaskRow
-              task={task}
-              projectName={nameOf(task.projectId)}
-              onOpen={() => navigation.push('TaskDetail', { taskId: task.id })}
-              onCycle={() => actions.cycleTaskStatus(task.id)}
-            />
-          </View>
-        ))}
-      </Card>
-    </View>
+    <Section key={title} title={`${title} (${tasks.length})`}>
+      <ListGroup>
+        {tasks.map((task, i) => {
+          const taskOverdue = isOverdue(task)
+          return (
+            <ListRow
+              key={task.id}
+              last={i === tasks.length - 1}
+              onPress={() => navigation.push('TaskDetail', { taskId: task.id })}
+            >
+              <View layout={{ flexDirection: 'row', alignItems: 'flex-start', gap: SPACE[2] }}>
+                <StatusButton status={task.status} onCycle={() => actions.cycleTaskStatus(task.id)} />
+                <View layout={{ flex: 1, gap: SPACE[1], paddingTop: 2 }}>
+                  <T step="heading" weight="medium" color={t.textPrimary} lines={2}>{task.title}</T>
+                  <T step="small" color={taskOverdue ? t.danger : t.textMuted} lines={1}>
+                    {`${nameOf(task.projectId)} · ${priorityLabel(task.priority)} · ${formatDue(task.dueAt)}`}
+                  </T>
+                </View>
+                {task.issueNumber !== null && <Chip title={`#${task.issueNumber}`} tone="accent" />}
+              </View>
+            </ListRow>
+          )
+        })}
+      </ListGroup>
+    </Section>
   )
 
   return (
-    <Screen>
-      <Text fontSize={28} fontWeight="bold" color={t.textPrimary}>Focus</Text>
-      <Text fontSize={13} color={t.textMuted}>Open work across projects, most urgent first. Tap the dot to cycle status.</Text>
+    <Screen padded={false}>
+      <PageHeader title="Focus" subtitle="Open work across projects, most urgent first. Tap a status icon to cycle it." bare />
       {open.length === 0 && (
-        <EmptyState title="All clear" body="No open tasks in active projects. Enjoy the quiet." />
+        <EmptyState
+          icon="checklist"
+          title="All clear"
+          body="No open tasks in active projects. Enjoy the quiet."
+        />
       )}
       {section('Overdue', overdue)}
       {section('Due today / tomorrow', dueSoon)}

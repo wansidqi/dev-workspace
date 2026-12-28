@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { Text, View } from 'nitro-ui-renderer'
+import { View } from 'nitro-ui-renderer'
 import { Linking } from 'nitro-links'
 import { GoogleSignIn, isSignInSuccess } from 'nitro-google-signin'
 import { useStore } from '../store'
-import { useTheme } from '../theme'
+import { RADIUS_MD, SPACE, useTheme } from '../theme'
 import * as api from '../api'
-import { Button, Card, Screen, SectionTitle, TextField } from '../ui'
+import { Button, Card, Chip, Notice, PageHeader, Screen, T, TextField } from '../ui'
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -29,6 +29,7 @@ export function SignInScreen() {
   const [signInError, setSignInError] = useState<string | null>(null)
   const [signingIn, setSigningIn] = useState(false)
   const [connectingToken, setConnectingToken] = useState(false)
+  const [showToken, setShowToken] = useState(false)
   const pollEpoch = useRef(0)
 
   const baseUrl = (): string => draftUrl.trim().replace(/\/+$/, '')
@@ -135,16 +136,14 @@ export function SignInScreen() {
   }
 
   return (
-    <Screen>
-      <Text fontSize={28} fontWeight="bold" color={t.textPrimary}>Sign in to DevSpace</Text>
-
-      <SectionTitle title="Server & sign-in" />
-      <Card>
-        <View layout={{ gap: 12 }}>
-          <Text fontSize={13} color={t.textSecondary}>
+    <Screen padded={false} opaque>
+      <PageHeader title="Sign in to DevSpace" subtitle="Connect to your DevSpace server" bare />
+      <Card variant="solid">
+        <View layout={{ gap: SPACE[4] }}>
+          <T step="body" color={t.textSecondary}>
             Sign in with your Google account to see your projects, tasks, notes and credentials.
             Run devspace-server on your computer and point this phone at its address.
-          </Text>
+          </T>
           <TextField
             key={`url-${state.settings.baseUrl}`}
             label="Server base URL"
@@ -154,56 +153,59 @@ export function SignInScreen() {
           />
 
           {device !== null ? (
-            <View layout={{ gap: 10 }}>
-              <Text fontSize={13} color={t.textPrimary}>
+            <View layout={{ gap: SPACE[3] }}>
+              <T step="body" color={t.textPrimary}>
                 {`Open ${device.verificationUrl} and enter this code:`}
-              </Text>
+              </T>
               <View
-                layout={{ paddingVertical: 12, paddingHorizontal: 16, alignItems: 'center', borderWidth: 1 }}
-                style={{ background: t.surfaceSunken, borderColor: t.borderLight, cornerRadius: 8 }}
+                layout={{ paddingVertical: SPACE[3], paddingHorizontal: SPACE[4], alignItems: 'center', borderWidth: 1 }}
+                style={{ background: t.surfaceSunken, borderColor: t.borderLight, cornerRadius: RADIUS_MD }}
               >
-                <Text fontSize={28} fontWeight="bold" color={t.accent} numberOfLines={1} iosRenderer="core-text">{device.userCode}</Text>
+                <T step="display" weight="bold" color={t.accent} lines={1}>{device.userCode}</T>
               </View>
-              <Text fontSize={12} color={t.textMuted}>
-                Waiting for you to approve it in your browser… Keep this screen open.
-              </Text>
-              <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
-                <Button title="Open browser again" variant="ghost" onPress={() => { Linking.openURL(device.verificationUrl).catch(() => undefined) }} />
+              <T step="small" color={t.textMuted}>Waiting for you to approve it in your browser… Keep this screen open.</T>
+              <View layout={{ flexDirection: 'row', gap: SPACE[2], flexWrap: 'wrap' }}>
+                <Button title="Open browser again" variant="secondary" onPress={() => { Linking.openURL(device.verificationUrl).catch(() => undefined) }} />
                 <Button title="Cancel" variant="ghost" onPress={cancelSignIn} />
               </View>
             </View>
           ) : (
-            <View layout={{ gap: 10 }}>
+            <View layout={{ gap: SPACE[3] }}>
               <Button
                 title={signingIn ? 'Starting sign-in…' : 'Sign in with Google'}
                 onPress={() => { void signInWithGoogle() }}
                 disabled={signingIn || state.syncing || baseUrl() === ''}
               />
-              {signInError !== null && <Text fontSize={13} color={t.danger}>{signInError}</Text>}
-              <Text fontSize={12} color={t.textMuted}>
+              {signInError !== null && <Notice tone="danger" message={signInError} />}
+              <T step="small" color={t.textMuted}>
                 On Android this opens Google's account picker and the server turns it into this
                 phone's own session token; on other platforms it approves a short code in your
                 browser instead. The session is kept on the phone so you stay signed in; Sign out
                 in Settings revokes it.
-              </Text>
-              <TextField
-                key={`token-${state.settings.baseUrl}`}
-                label="Or paste an access token (fallback)"
-                placeholder="Only if your server has api_token configured"
-                onChanged={setDraftToken}
-              />
+              </T>
               <View layout={{ flexDirection: 'row' }}>
-                <Button
-                  title={connectingToken || state.syncing ? 'Connecting…' : 'Connect with token'}
-                  variant="ghost"
-                  onPress={connectWithToken}
-                  disabled={state.syncing || baseUrl() === ''}
-                />
+                <Chip title="Or connect with an access token" onPress={() => setShowToken(!showToken)} />
               </View>
+              {showToken && (
+                <View layout={{ gap: SPACE[3] }}>
+                  <TextField
+                    key={`token-${state.settings.baseUrl}`}
+                    label="Access token (fallback)"
+                    placeholder="Only if your server has api_token configured"
+                    onChanged={setDraftToken}
+                  />
+                  <Button
+                    title={connectingToken || state.syncing ? 'Connecting…' : 'Connect with token'}
+                    variant="secondary"
+                    onPress={connectWithToken}
+                    disabled={state.syncing || baseUrl() === ''}
+                  />
+                </View>
+              )}
             </View>
           )}
-          {state.syncing && <Text fontSize={13} color={t.textSecondary}>Connecting…</Text>}
-          {state.syncError !== null && <Text fontSize={13} color={t.danger}>{state.syncError}</Text>}
+          {state.syncing && <Notice message="Connecting…" />}
+          {state.syncError !== null && <Notice tone="danger" message={state.syncError} />}
         </View>
       </Card>
     </Screen>

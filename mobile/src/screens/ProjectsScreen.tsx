@@ -1,8 +1,10 @@
 import { useState } from 'react'
-import { Text, View } from 'nitro-ui-renderer'
+import { View } from 'nitro-ui-renderer'
 import { useStore } from '../store'
-import { useTheme } from '../theme'
-import { Button, Card, Chip, EmptyState, Pressable, Screen, TextField } from '../ui'
+import { SPACE, useTheme } from '../theme'
+import {
+  AppIcon, Button, Card, Chip, EmptyState, ListGroup, ListRow, PageHeader, Pressable, Screen, T, TextField,
+} from '../ui'
 import type { RootNavigation } from '../nav'
 
 export function ProjectsScreen({ navigation }: { navigation: RootNavigation }) {
@@ -29,28 +31,22 @@ export function ProjectsScreen({ navigation }: { navigation: RootNavigation }) {
   }
 
   return (
-    <Screen>
-      <Text fontSize={28} fontWeight="bold" color={t.textPrimary}>Projects</Text>
-      {!state.settings.connected && (
-        <Text fontSize={13} color={t.textMuted}>
-          Demo data on this device. Connect your DevSpace server in Settings to sync.
-        </Text>
-      )}
+    <Screen padded={false}>
+      <PageHeader title="Projects" subtitle="Your DevSpace workspaces" bare />
+      <TextField label="Filter projects" placeholder="Filter by name" onChanged={setQuery} />
 
-      <TextField label="Search projects" placeholder="Filter by name" onChanged={setQuery} />
-
-      <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
-        <Chip title={showArchived ? 'Hide archived' : 'Show archived'} selected={showArchived} onPress={() => setShowArchived(!showArchived)} />
-        <Chip title="+ New project" onPress={() => setCreating(!creating)} />
+      <View layout={{ flexDirection: 'row', gap: SPACE[2], flexWrap: 'wrap' }}>
+        <Chip title={showArchived ? 'Hide archived' : 'Show archived'} tone={showArchived ? 'accent' : 'neutral'} onPress={() => setShowArchived(!showArchived)} />
+        <Chip title="New project" tone="accent" onPress={() => setCreating(!creating)} />
       </View>
 
       {creating && (
         <Card>
-          <View layout={{ gap: 12 }}>
+          <View layout={{ gap: SPACE[3] }}>
             <TextField label="Name" placeholder="My project" onChanged={setNewName} />
             <TextField label="Description (optional)" placeholder="What is this project?" onChanged={setNewDescription} />
-            <View layout={{ flexDirection: 'row', gap: 8 }}>
-              <Button title="Create project" onPress={create} disabled={newName.trim() === ''} />
+            <View layout={{ flexDirection: 'row', gap: SPACE[2] }}>
+              <Button title="Create project" onPress={create} disabled={newName.trim() === ''} layout={{ flex: 1 }} />
               <Button title="Cancel" variant="ghost" onPress={() => setCreating(false)} />
             </View>
           </View>
@@ -59,34 +55,43 @@ export function ProjectsScreen({ navigation }: { navigation: RootNavigation }) {
 
       {visible.length === 0 && (
         <EmptyState
+          icon="folder"
           title="No projects"
           body={query.trim() !== '' ? 'Nothing matches that filter.' : 'Create your first project to get started.'}
+          action={query.trim() === '' && !creating ? <Button title="New project" onPress={() => setCreating(true)} /> : undefined}
         />
       )}
 
-      {visible.map((project) => {
-        const projectTasks = state.tasks.filter((task) => task.projectId === project.id)
-        const open = projectTasks.filter((task) => task.status !== 'done').length
-        const notes = state.notes.filter((n) => n.projectId === project.id && n.taskId === null).length
-        return (
-          <Pressable key={project.id} onPress={() => navigation.push('ProjectDetail', { projectId: project.id })}>
-            <Card>
-              <View layout={{ gap: 4 }}>
-                <View layout={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Text fontSize={17} fontWeight="semibold" color={t.textPrimary} numberOfLines={1} iosRenderer="core-text">{project.name}</Text>
-                  {project.archived && <Chip title="Archived" />}
+      {visible.length > 0 && (
+        <ListGroup>
+          {visible.map((project, i) => {
+            const projectTasks = state.tasks.filter((task) => task.projectId === project.id)
+            const open = projectTasks.filter((task) => task.status !== 'done').length
+            const notes = state.notes.filter((n) => n.projectId === project.id && n.taskId === null).length
+            return (
+              <ListRow
+                key={project.id}
+                last={i === visible.length - 1}
+                onPress={() => navigation.push('ProjectDetail', { projectId: project.id })}
+              >
+                <View layout={{ flexDirection: 'row', alignItems: 'center', gap: SPACE[3] }}>
+                  <View layout={{ flex: 1, gap: SPACE[1] }}>
+                    <View layout={{ flexDirection: 'row', alignItems: 'center', gap: SPACE[2] }}>
+                      <T step="heading" weight="semibold" color={t.textPrimary} lines={1}>{project.name}</T>
+                      {project.archived && <Chip title="Archived" />}
+                    </View>
+                    {project.description !== null && <T step="body" color={t.textSecondary} lines={2}>{project.description}</T>}
+                    <T step="small" color={t.textMuted} lines={1}>
+                      {`${open} open · ${projectTasks.length - open} done · ${notes} notes`}
+                    </T>
+                  </View>
+                  <AppIcon name="chevron_right" size={16} color={t.textMuted} />
                 </View>
-                {project.description !== null && (
-                  <Text fontSize={14} color={t.textSecondary} numberOfLines={2}>{project.description}</Text>
-                )}
-                <Text fontSize={12} color={t.textMuted} numberOfLines={1} iosRenderer="core-text">
-                  {`${open} open · ${projectTasks.length - open} done · ${notes} notes`}
-                </Text>
-              </View>
-            </Card>
-          </Pressable>
-        )
-      })}
+              </ListRow>
+            )
+          })}
+        </ListGroup>
+      )}
     </Screen>
   )
 }

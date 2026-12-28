@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
-import { Text, View } from 'nitro-ui-renderer'
+import { View } from 'nitro-ui-renderer'
 import { useStore } from '../store'
-import { useTheme } from '../theme'
-import { Button, Card, Chip, EmptyState, Screen, Segmented, TextField } from '../ui'
+import { SPACE, useTheme } from '../theme'
+import {
+  Button, Card, Chip, EmptyState, Notice, PageHeader, Pressable, Screen, Segmented, T, TextField,
+} from '../ui'
 import { MarkdownPreview } from '../markdown'
 import type { RootNavigation } from '../nav'
 import type { Id, NoteKind } from '../domain'
@@ -49,7 +51,7 @@ export function NoteScreen({ navigation, route }: {
   if (note === undefined) {
     return (
       <Screen>
-        <EmptyState title="Note not found" body="It may have been deleted on another device." />
+        <EmptyState icon="edit" title="Note not found" body="It may have been deleted on another device." />
       </Screen>
     )
   }
@@ -70,27 +72,26 @@ export function NoteScreen({ navigation, route }: {
   }
 
   return (
-    <Screen>
-      <Text fontSize={24} fontWeight="bold" color={t.textPrimary}>{title}</Text>
-      <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
-        <Text fontSize={12} color={t.textMuted} numberOfLines={1} iosRenderer="core-text">
-          {`Updated ${formatDate(note.updatedAt)}`}
-        </Text>
-        {parentTask !== undefined && (
-          <Chip title={`Task: ${parentTask.title}`} onPress={() => navigation.push('TaskDetail', { taskId: parentTask.id })} />
-        )}
-      </View>
+    <Screen padded={false} opaque>
+      <PageHeader title={title} subtitle={`Updated ${formatDate(note.updatedAt)} · ${noteKindLabel(kind)}`} bare />
+      {parentTask !== undefined && (
+        <View layout={{ flexDirection: 'row' }}>
+          <Pressable onPress={() => navigation.push('TaskDetail', { taskId: parentTask.id })}>
+            <Chip title={`Task: ${parentTask.title}`} />
+          </Pressable>
+        </View>
+      )}
 
       {!loaded ? (
-        <Card>
-          <View layout={{ gap: 10 }}>
+        <Card variant="solid">
+          <View layout={{ gap: SPACE[2] }}>
             {loadError === null ? (
-              <Text fontSize={14} color={t.textSecondary}>Loading note…</Text>
+              <T step="prose" color={t.textMuted}>Loading note…</T>
             ) : (
               <>
-                <Text fontSize={14} color={t.danger}>{loadError}</Text>
+                <Notice tone="danger" message={loadError} />
                 <View layout={{ flexDirection: 'row' }}>
-                  <Button title="Retry" variant="ghost" onPress={() => setLoadAttempt((n) => n + 1)} />
+                  <Button title="Retry" variant="secondary" onPress={() => setLoadAttempt((n) => n + 1)} />
                 </View>
               </>
             )}
@@ -108,18 +109,20 @@ export function NoteScreen({ navigation, route }: {
           />
 
           {mode === 'preview' ? (
-            <MarkdownPreview body={body} />
+            <Card variant="solid">
+              <MarkdownPreview body={body} />
+            </Card>
           ) : (
-            <View layout={{ gap: 14 }}>
+            <View layout={{ gap: SPACE[3] }}>
               <TextField
                 key={`title-${note.id}-${note.updatedAt}`}
                 label="Title"
                 defaultValue={note.title}
                 onChanged={setDraftTitle}
               />
-              <View layout={{ gap: 6 }}>
-                <Text fontSize={12} fontWeight="semibold" color={t.textSecondary} numberOfLines={1} iosRenderer="core-text">KIND</Text>
-                <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+              <View layout={{ gap: SPACE[2] }}>
+                <T step="micro" weight="semibold" color={t.textMuted} lines={1}>KIND</T>
+                <View layout={{ flexDirection: 'row', gap: SPACE[2], flexWrap: 'wrap' }}>
                   {NOTE_KINDS.map((k) => (
                     <Chip key={k} title={noteKindLabel(k)} selected={kind === k} onPress={() => setDraftKind(k)} />
                   ))}
@@ -134,9 +137,9 @@ export function NoteScreen({ navigation, route }: {
                 defaultValue={note.body}
                 onChanged={setDraftBody}
               />
-              {dirty && <Text fontSize={13} color={t.warning}>Unsaved changes — Preview shows your draft.</Text>}
-              {savedFlash && !dirty && <Text fontSize={13} color={t.success}>Saved.</Text>}
-              <View layout={{ flexDirection: 'row', gap: 8 }}>
+              {dirty && <Notice tone="warning" message="Unsaved changes — Preview shows your draft." />}
+              {savedFlash && !dirty && <Notice tone="success" message="Saved." />}
+              <View layout={{ flexDirection: 'row' }}>
                 <Button title="Save note" onPress={save} disabled={title.trim() === ''} />
               </View>
             </View>
@@ -145,11 +148,9 @@ export function NoteScreen({ navigation, route }: {
       )}
 
       {note.objectKey !== null && (
-        <Card>
-          <Text fontSize={12} color={t.textMuted} numberOfLines={1} iosRenderer="core-text">
-            {`Stored as object ${note.objectKey} · plain markdown, like desktop files.`}
-          </Text>
-        </Card>
+        <T step="micro" color={t.textMuted} lines={1}>
+          {`Stored as object ${note.objectKey} · plain markdown, like desktop files.`}
+        </T>
       )}
     </Screen>
   )

@@ -1,8 +1,11 @@
 import { useState } from 'react'
-import { Text, View } from 'nitro-ui-renderer'
+import { View } from 'nitro-ui-renderer'
 import { useStore } from '../store'
-import { useTheme } from '../theme'
-import { Button, Card, Chip, EmptyState, Pressable, Screen, SectionTitle, Segmented, StatusDot, TextField } from '../ui'
+import { SPACE, useTheme } from '../theme'
+import {
+  AppIcon, Button, Card, Chip, EmptyState, ListGroup, ListRow, Notice, PageHeader, Pressable, Screen,
+  Section, Segmented, StatusButton, T, TextField,
+} from '../ui'
 import type { RootNavigation } from '../nav'
 import type { Id, NoteKind, TaskPriority } from '../domain'
 import {
@@ -41,7 +44,7 @@ export function ProjectDetailScreen({ navigation, route }: {
   if (project === undefined) {
     return (
       <Screen>
-        <EmptyState title="Project not found" body="It may have been deleted on another device." />
+        <EmptyState icon="folder" title="Project not found" body="It may have been deleted on another device." />
       </Screen>
     )
   }
@@ -86,48 +89,44 @@ export function ProjectDetailScreen({ navigation, route }: {
     navigation.push('NoteDetail', { noteId: note.id })
   }
 
+  const statusStrip = [
+    { label: 'Open', value: String(openCount), danger: false },
+    { label: 'Done', value: String(projectTasks.length - openCount), danger: false },
+    { label: 'Overdue', value: String(overdueCount), danger: overdueCount > 0 },
+  ]
+
   return (
-    <Screen>
-      <View layout={{ gap: 4 }}>
-        <Text fontSize={26} fontWeight="bold" color={t.textPrimary}>{project.name}</Text>
-        {project.description !== null && <Text fontSize={14} color={t.textSecondary}>{project.description}</Text>}
-        <Text fontSize={12} color={t.textMuted} numberOfLines={1} iosRenderer="core-text">
-          {project.archived ? 'Archived' : 'Active'}
-          {` · Updated ${formatDate(project.updatedAt)}`}
-        </Text>
-      </View>
+    <Screen padded={false}>
+      <PageHeader
+        title={project.name}
+        subtitle={`${project.archived ? 'Archived' : 'Active'} · Updated ${formatDate(project.updatedAt)}`}
+        actions={<Chip title={project.archived ? 'Unarchive' : 'Archive'} onPress={() => actions.setProjectArchived(project.id, !project.archived)} />}
+        bare
+      />
 
-      <View layout={{ flexDirection: 'row', gap: 8 }}>
-        <Button
-          title={project.archived ? 'Unarchive' : 'Archive'}
-          variant="ghost"
-          onPress={() => actions.setProjectArchived(project.id, !project.archived)}
-        />
-      </View>
-
-      <View layout={{ flexDirection: 'row', gap: 8 }}>
-        {[
-          { label: 'Open tasks', value: String(openCount) },
-          { label: 'Done', value: String(projectTasks.length - openCount) },
-          { label: 'Overdue', value: String(overdueCount) },
-        ].map((stat) => (
-          <View key={stat.label} layout={{ flex: 1 }}>
-            <Card>
-              <View layout={{ alignItems: 'center', gap: 2 }}>
-                <Text fontSize={20} fontWeight="bold" color={stat.label === 'Overdue' && overdueCount > 0 ? t.danger : t.textPrimary} numberOfLines={1} iosRenderer="core-text">{stat.value}</Text>
-                <Text fontSize={11} color={t.textSecondary} numberOfLines={1} iosRenderer="core-text">{stat.label.toUpperCase()}</Text>
+      {/* Flat status strip instead of a row of metric cards. */}
+      <View>
+        <View layout={{ flexDirection: 'row', alignItems: 'center', paddingVertical: SPACE[3] }}>
+          {statusStrip.map((stat, i) => (
+            <View key={stat.label} layout={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
+              {i > 0 && <View layout={{ width: 1, height: 20, marginRight: SPACE[4] }} style={{ background: t.borderSubtle }} />}
+              <View layout={{ flexDirection: 'row', alignItems: 'center', gap: SPACE[1] }}>
+                {stat.danger && <AppIcon name="alert" size={14} color={t.danger} />}
+                <T step="heading" weight="semibold" color={stat.danger ? t.danger : t.textPrimary} lines={1}>{stat.value}</T>
+                <T step="small" color={t.textMuted} lines={1}>{stat.label}</T>
               </View>
-            </Card>
-          </View>
-        ))}
+            </View>
+          ))}
+        </View>
+        <View layout={{ height: 1 }} style={{ background: t.borderSubtle }} />
       </View>
 
       <Segmented options={SEGMENTS} value={segment} onChange={setSegment} />
 
       {segment === 'tasks' && (
         <>
-          <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-            <Chip title="+ New task" onPress={() => setAddingTask(!addingTask)} />
+          <View layout={{ flexDirection: 'row', gap: SPACE[2], flexWrap: 'wrap', alignItems: 'center' }}>
+            <Chip title="New task" tone="accent" onPress={() => setAddingTask(!addingTask)} />
             {tagFilter === null && projectTasks.length > 0 && (
               <>
                 <Chip title="Collapse all" onPress={() => setCollapsed(new Set(projectTasks.filter((task) => childCount(projectTasks, task.id) > 0).map((task) => task.id)))} />
@@ -137,25 +136,28 @@ export function ProjectDetailScreen({ navigation, route }: {
           </View>
 
           {allTags.length > 0 && (
-            <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+            <View layout={{ flexDirection: 'row', gap: SPACE[2], flexWrap: 'wrap' }}>
               <Chip title="All tags" selected={tagFilter === null} onPress={() => setTagFilter(null)} />
               {allTags.map((tag) => (
-                <Chip key={tag} title={tag} selected={tagFilter === tag} onPress={() => setTagFilter(tagFilter === tag ? null : tag)} />
+                <Chip key={tag} title={tag} tone="tag" selected={tagFilter === tag} onPress={() => setTagFilter(tagFilter === tag ? null : tag)} />
               ))}
             </View>
           )}
 
           {addingTask && (
             <Card>
-              <View layout={{ gap: 12 }}>
+              <View layout={{ gap: SPACE[3] }}>
                 <TextField label="Title" placeholder="What needs doing?" onChanged={setNewTaskTitle} />
-                <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
-                  {TASK_PRIORITIES.map((p) => (
-                    <Chip key={p} title={priorityLabel(p)} selected={newTaskPriority === p} onPress={() => setNewTaskPriority(p)} />
-                  ))}
+                <View layout={{ gap: SPACE[2] }}>
+                  <T step="micro" weight="semibold" color={t.textMuted} lines={1}>PRIORITY</T>
+                  <View layout={{ flexDirection: 'row', gap: SPACE[2], flexWrap: 'wrap' }}>
+                    {TASK_PRIORITIES.map((p) => (
+                      <Chip key={p} title={priorityLabel(p)} selected={newTaskPriority === p} onPress={() => setNewTaskPriority(p)} />
+                    ))}
+                  </View>
                 </View>
-                <View layout={{ flexDirection: 'row', gap: 8 }}>
-                  <Button title="Add task" onPress={createTask} disabled={newTaskTitle.trim() === ''} />
+                <View layout={{ flexDirection: 'row', gap: SPACE[2] }}>
+                  <Button title="Add task" onPress={createTask} disabled={newTaskTitle.trim() === ''} layout={{ flex: 1 }} />
                   <Button title="Cancel" variant="ghost" onPress={() => setAddingTask(false)} />
                 </View>
               </View>
@@ -163,167 +165,198 @@ export function ProjectDetailScreen({ navigation, route }: {
           )}
 
           {visibleTasks.length === 0 && !addingTask && (
-            <EmptyState title="No tasks" body={tagFilter !== null ? `No tasks tagged “${tagFilter}”.` : 'Add the first task, or create one from desktop.'} />
+            <EmptyState
+              icon="checklist"
+              title="No tasks"
+              body={tagFilter !== null ? `No tasks tagged “${tagFilter}”.` : 'Add the first task, or create one from desktop.'}
+              action={tagFilter === null ? <Button title="New task" onPress={() => setAddingTask(true)} /> : undefined}
+            />
           )}
 
-          <Card>
-            {visibleTasks.map(({ task, depth }, i) => {
-              const kids = childCount(projectTasks, task.id)
-              const isCollapsed = collapsed.has(task.id)
-              return (
-                <View key={task.id}>
-                  {i > 0 && <View layout={{ height: 1 }} style={{ background: t.borderSubtle }} />}
-                  <View layout={{ flexDirection: 'row', gap: 10, paddingVertical: 11, marginLeft: depth * 18, alignItems: 'flex-start' }}>
-                    <Pressable onPress={() => actions.cycleTaskStatus(task.id)} layout={{ paddingTop: 4 }}>
-                      <StatusDot status={task.status} />
-                    </Pressable>
-                    <Pressable onPress={() => navigation.push('TaskDetail', { taskId: task.id })} layout={{ flex: 1 }}>
-                      <View layout={{ gap: 2 }}>
-                        <Text fontSize={15} fontWeight="medium" color={task.status === 'done' ? t.textMuted : t.textPrimary} numberOfLines={2}>{task.title}</Text>
-                        <Text fontSize={12} color={isOverdue(task) ? t.danger : t.textMuted} numberOfLines={1} iosRenderer="core-text">
+          {visibleTasks.length > 0 && (
+            <ListGroup>
+              {visibleTasks.map(({ task, depth }, i) => {
+                const kids = childCount(projectTasks, task.id)
+                const isCollapsed = collapsed.has(task.id)
+                const indent = depth * SPACE[4]
+                return (
+                  <ListRow
+                    key={task.id}
+                    last={i === visibleTasks.length - 1}
+                    indent={indent}
+                    onPress={() => navigation.push('TaskDetail', { taskId: task.id })}
+                  >
+                    <View layout={{ flexDirection: 'row', gap: SPACE[2], alignItems: 'flex-start' }}>
+                      <StatusButton status={task.status} onCycle={() => actions.cycleTaskStatus(task.id)} />
+                      <View layout={{ flex: 1, gap: SPACE[1] }}>
+                        <T step="heading" weight="medium" color={task.status === 'done' ? t.textMuted : t.textPrimary} lines={2}>{task.title}</T>
+                        <T step="small" color={isOverdue(task) ? t.danger : t.textMuted} lines={1}>
                           {`${statusLabel(task.status)} · ${priorityLabel(task.priority)} · ${formatDue(task.dueAt, task.status)}${task.issueNumber !== null ? ` · #${task.issueNumber}` : ''}`}
-                        </Text>
+                        </T>
                         {task.tags.length > 0 && (
-                          <Text fontSize={12} color={t.textMuted} numberOfLines={1} iosRenderer="core-text">{task.tags.map((tag) => `#${tag}`).join('  ')}</Text>
+                          <View layout={{ flexDirection: 'row', gap: SPACE[1], flexWrap: 'wrap' }}>
+                            {task.tags.map((tag) => <Chip key={tag} title={`#${tag}`} tone="tag" />)}
+                          </View>
                         )}
                       </View>
-                    </Pressable>
-                    {kids > 0 && (
-                      <Pressable onPress={() => toggleCollapsed(task.id)} layout={{ paddingTop: 2 }}>
-                        <Text fontSize={13} color={t.accent} numberOfLines={1} iosRenderer="core-text">
-                          {isCollapsed ? `› +${kids}` : '⌄'}
-                        </Text>
-                      </Pressable>
-                    )}
-                  </View>
-                </View>
-              )
-            })}
-          </Card>
+                      {kids > 0 && (
+                        <Pressable onPress={() => toggleCollapsed(task.id)} layout={{ minWidth: 44, minHeight: 36, alignItems: 'center', justifyContent: 'center' }}>
+                          <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+                            <AppIcon name={isCollapsed ? 'chevron_right' : 'chevron_down'} size={16} color={t.textMuted} />
+                            {isCollapsed && <T step="small" color={t.textMuted} lines={1}>{`+${kids}`}</T>}
+                          </View>
+                        </Pressable>
+                      )}
+                    </View>
+                  </ListRow>
+                )
+              })}
+            </ListGroup>
+          )}
         </>
       )}
 
       {segment === 'notes' && (
         <>
           <View layout={{ flexDirection: 'row' }}>
-            <Chip title="+ New note" onPress={() => setAddingNote(!addingNote)} />
+            <Chip title="New note" tone="accent" onPress={() => setAddingNote(!addingNote)} />
           </View>
           {addingNote && (
             <Card>
-              <View layout={{ gap: 12 }}>
+              <View layout={{ gap: SPACE[3] }}>
                 <TextField label="Title" placeholder="Note title" onChanged={setNewNoteTitle} />
-                <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
-                  {NOTE_KINDS.map((kind) => (
-                    <Chip key={kind} title={noteKindLabel(kind)} selected={newNoteKind === kind} onPress={() => setNewNoteKind(kind)} />
-                  ))}
+                <View layout={{ gap: SPACE[2] }}>
+                  <T step="micro" weight="semibold" color={t.textMuted} lines={1}>KIND</T>
+                  <View layout={{ flexDirection: 'row', gap: SPACE[2], flexWrap: 'wrap' }}>
+                    {NOTE_KINDS.map((kind) => (
+                      <Chip key={kind} title={noteKindLabel(kind)} selected={newNoteKind === kind} onPress={() => setNewNoteKind(kind)} />
+                    ))}
+                  </View>
                 </View>
-                <View layout={{ flexDirection: 'row', gap: 8 }}>
-                  <Button title="Create note" onPress={createNote} disabled={newNoteTitle.trim() === ''} />
+                <View layout={{ flexDirection: 'row', gap: SPACE[2] }}>
+                  <Button title="Create note" onPress={createNote} disabled={newNoteTitle.trim() === ''} layout={{ flex: 1 }} />
                   <Button title="Cancel" variant="ghost" onPress={() => setAddingNote(false)} />
                 </View>
               </View>
             </Card>
           )}
           {projectNotes.length === 0 && !addingNote && (
-            <EmptyState title="No project notes" body="Notes here are not attached to a task. Task descriptions live on each task page." />
+            <EmptyState
+              icon="edit"
+              title="No project notes"
+              body="Notes here are not attached to a task. Task descriptions live on each task page."
+              action={<Button title="New note" onPress={() => setAddingNote(true)} />}
+            />
           )}
-          {projectNotes.map((note) => (
-            <Pressable key={note.id} onPress={() => navigation.push('NoteDetail', { noteId: note.id })}>
-              <Card>
-                <View layout={{ gap: 3 }}>
-                  <View layout={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Text fontSize={16} fontWeight="semibold" color={t.textPrimary} numberOfLines={1} iosRenderer="core-text">{note.title}</Text>
+          {projectNotes.length > 0 && (
+            <ListGroup>
+              {projectNotes.map((note, i) => (
+                <ListRow key={note.id} last={i === projectNotes.length - 1} onPress={() => navigation.push('NoteDetail', { noteId: note.id })}>
+                  <View layout={{ flexDirection: 'row', alignItems: 'center', gap: SPACE[3] }}>
+                    <View layout={{ flex: 1, gap: SPACE[1] }}>
+                      <T step="heading" weight="medium" color={t.textPrimary} lines={1}>{note.title}</T>
+                      <T step="small" color={t.textMuted} lines={1}>{`Updated ${formatDate(note.updatedAt)}`}</T>
+                    </View>
                     <Chip title={noteKindLabel(note.kind)} />
+                    <AppIcon name="chevron_right" size={16} color={t.textMuted} />
                   </View>
-                  <Text fontSize={12} color={t.textMuted} numberOfLines={1} iosRenderer="core-text">{`Updated ${formatDate(note.updatedAt)}`}</Text>
-                </View>
-              </Card>
-            </Pressable>
-          ))}
+                </ListRow>
+              ))}
+            </ListGroup>
+          )}
         </>
       )}
 
       {segment === 'files' && (
         <>
           {projectFiles.length === 0 && (
-            <EmptyState title="No files" body="Attachments copied into this project on desktop show up here." />
+            <EmptyState icon="folder" title="No files" body="Attachments copied into this project on desktop show up here." />
           )}
-          {projectFiles.map((file) => {
-            const task = file.taskId !== null ? state.tasks.find((task) => task.id === file.taskId) : undefined
-            const risky = isLaunchRisky(file.name)
-            const expanded = openAttachment === file.id
-            return (
-              <Pressable key={file.id} onPress={() => setOpenAttachment(expanded ? null : file.id)}>
-                <Card>
-                  <View layout={{ gap: 3 }}>
-                    <Text fontSize={15} fontWeight="medium" color={t.textPrimary} numberOfLines={1} iosRenderer="core-text">{file.name}</Text>
-                    <Text fontSize={12} color={t.textMuted} numberOfLines={1} iosRenderer="core-text">
-                      {`${formatSize(file.sizeBytes)} · ${formatDate(file.createdAt)}${task !== undefined ? ` · ${task.title}` : ''}${file.isLinked ? ' · Linked' : ''}`}
-                    </Text>
-                    {risky && <Text fontSize={12} color={t.warning}>Executable/script: never auto-opened on mobile. Open on desktop.</Text>}
-                    {expanded && !risky && (
-                      <Text fontSize={12} color={t.textSecondary}>
-                        Tap again to close. File delivery goes through your DevSpace server.
-                      </Text>
-                    )}
-                  </View>
-                </Card>
-              </Pressable>
-            )
-          })}
+          {projectFiles.length > 0 && (
+            <ListGroup>
+              {projectFiles.map((file, i) => {
+                const task = file.taskId !== null ? state.tasks.find((task) => task.id === file.taskId) : undefined
+                const risky = isLaunchRisky(file.name)
+                const expanded = openAttachment === file.id
+                return (
+                  <ListRow key={file.id} last={i === projectFiles.length - 1} onPress={() => setOpenAttachment(expanded ? null : file.id)}>
+                    <View layout={{ gap: SPACE[1] }}>
+                      <View layout={{ flexDirection: 'row', alignItems: 'center', gap: SPACE[2] }}>
+                        <View layout={{ flex: 1 }}>
+                          <T step="heading" weight="medium" color={t.textPrimary} lines={1}>{file.name}</T>
+                        </View>
+                        <AppIcon name={expanded ? 'chevron_down' : 'chevron_right'} size={16} color={t.textMuted} />
+                      </View>
+                      <T step="small" color={t.textMuted} lines={1}>
+                        {`${formatSize(file.sizeBytes)} · ${formatDate(file.createdAt)}${task !== undefined ? ` · ${task.title}` : ''}${file.isLinked ? ' · Linked' : ''}`}
+                      </T>
+                      {risky && <Notice tone="warning" message="Executable or script: never auto-opened on mobile. Open on desktop." />}
+                      {expanded && !risky && <T step="small" color={t.textSecondary}>File delivery goes through your DevSpace server.</T>}
+                    </View>
+                  </ListRow>
+                )
+              })}
+            </ListGroup>
+          )}
         </>
       )}
 
       {segment === 'repos' && (
         <>
           {projectRepos.length === 0 && (
-            <EmptyState title="No repositories" body="Link git repos from the desktop app. Mobile lists them; it never runs git." />
+            <EmptyState icon="folder" title="No repositories" body="Link git repos from the desktop app. Mobile lists them; it never runs git." />
           )}
-          {projectRepos.map((repo) => {
-            const links = state.commitLinks.filter((l) => l.repoId === repo.id).length
-            return (
-              <Card key={repo.id}>
-                <View layout={{ gap: 3 }}>
-                  <Text fontSize={16} fontWeight="semibold" color={t.textPrimary} numberOfLines={1} iosRenderer="core-text">{repo.name}</Text>
-                  <Text fontSize={12} color={t.textMuted} numberOfLines={1} iosRenderer="core-text">{`${links} linked commits · path on desktop: ${repo.path}`}</Text>
-                </View>
-              </Card>
-            )
-          })}
+          {projectRepos.length > 0 && (
+            <ListGroup>
+              {projectRepos.map((repo, i) => {
+                const links = state.commitLinks.filter((l) => l.repoId === repo.id).length
+                return (
+                  <ListRow key={repo.id} last={i === projectRepos.length - 1}>
+                    <View layout={{ gap: SPACE[1] }}>
+                      <T step="heading" weight="semibold" color={t.textPrimary} lines={1}>{repo.name}</T>
+                      <T step="small" color={t.textMuted} lines={1}>{`${links} linked commits · path on desktop: ${repo.path}`}</T>
+                    </View>
+                  </ListRow>
+                )
+              })}
+            </ListGroup>
+          )}
         </>
       )}
 
       {segment === 'time' && (
         <>
-          <Text fontSize={13} color={t.textMuted}>
-            {`Timesheet for ${month}, built from git commits on desktop. Total: ${monthHours.toFixed(1)} h`}
-          </Text>
+          <Notice message={`Timesheet for ${month}, built from git commits on desktop. Total: ${monthHours.toFixed(1)} h`} />
           {monthRows.length === 0 && (
-            <EmptyState title="No rows this month" body="Generate the timesheet on desktop; rows appear here." />
+            <EmptyState icon="checklist" title="No rows this month" body="Generate the timesheet on desktop; rows appear here." />
           )}
-          <Card>
-            {monthRows.map((row, i) => (
-              <View key={row.id}>
-                {i > 0 && <View layout={{ height: 1 }} style={{ background: t.borderSubtle }} />}
-                <View layout={{ paddingVertical: 10, gap: 2 }}>
-                  <View layout={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                    <Text fontSize={15} fontWeight="medium" color={t.textPrimary} numberOfLines={1} iosRenderer="core-text">{row.title}</Text>
-                    <Text fontSize={15} fontWeight="semibold" color={t.textPrimary} numberOfLines={1} iosRenderer="core-text">{row.hours !== null ? `${row.hours} h` : '—'}</Text>
+          {monthRows.length > 0 && (
+            <ListGroup solid>
+              {monthRows.map((row, i) => (
+                <ListRow key={row.id} last={i === monthRows.length - 1}>
+                  <View layout={{ gap: SPACE[1] }}>
+                    <View layout={{ flexDirection: 'row', justifyContent: 'space-between', gap: SPACE[2] }}>
+                      <View layout={{ flex: 1 }}>
+                        <T step="heading" weight="medium" color={t.textPrimary} lines={1}>{row.title}</T>
+                      </View>
+                      <T step="heading" weight="semibold" color={t.textPrimary} lines={1}>{row.hours !== null ? `${row.hours} h` : '—'}</T>
+                    </View>
+                    <T step="small" color={t.textMuted} lines={1}>
+                      {`${row.dateFrom} → ${row.dateTo} · ${row.commitCount} commits`}
+                    </T>
                   </View>
-                  <Text fontSize={12} color={t.textMuted} numberOfLines={1} iosRenderer="core-text">
-                    {`${row.dateFrom} → ${row.dateTo} · ${row.commitCount} commits`}
-                  </Text>
-                </View>
-              </View>
-            ))}
-          </Card>
+                </ListRow>
+              ))}
+            </ListGroup>
+          )}
         </>
       )}
 
-      <SectionTitle title="More on desktop" />
-      <Text fontSize={13} color={t.textMuted}>
-        Git changes/history, terminal, run commands and the IDE launch live on desktop where your repos are. Mobile is for triage and notes.
-      </Text>
+      <Section title="More on desktop">
+        <T step="small" color={t.textMuted}>
+          Git changes/history, terminal, run commands and the IDE launch live on desktop where your repos are. Mobile is for triage and notes.
+        </T>
+      </Section>
     </Screen>
   )
 }

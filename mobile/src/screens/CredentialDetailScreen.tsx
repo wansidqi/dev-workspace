@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
-import { Text, View } from 'nitro-ui-renderer'
+import { View } from 'nitro-ui-renderer'
 import { useStore } from '../store'
-import { useTheme } from '../theme'
-import { Button, Card, Chip, EmptyState, Screen, TextField } from '../ui'
+import { RADIUS_MD, SPACE, useTheme } from '../theme'
+import {
+  Button, Card, Chip, EmptyState, Label, ListGroup, ListRow, Notice, PageHeader, Pressable, Screen, T, TextField,
+} from '../ui'
 import type { RootNavigation } from '../nav'
 import type { Id } from '../domain'
 import { credentialKindLabel, formatDate } from '../domain'
@@ -37,7 +39,7 @@ export function CredentialDetailScreen({ navigation, route }: {
   if (cred === undefined) {
     return (
       <Screen>
-        <EmptyState title="Credential not found" body="It may have been deleted on another device." />
+        <EmptyState icon="lock" title="Credential not found" body="It may have been deleted on another device." />
       </Screen>
     )
   }
@@ -68,58 +70,56 @@ export function CredentialDetailScreen({ navigation, route }: {
   }
 
   return (
-    <Screen>
-      <Text fontSize={24} fontWeight="bold" color={t.textPrimary}>{cred.label}</Text>
-      <View layout={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+    <Screen padded={false} opaque>
+      <View layout={{ flexDirection: 'row', gap: SPACE[2], flexWrap: 'wrap', paddingTop: SPACE[2] }}>
         <Chip title={credentialKindLabel(cred.kind)} />
         {project !== undefined && (
-          <Chip title={project.name} onPress={() => navigation.push('ProjectDetail', { projectId: project.id })} />
+          <Pressable onPress={() => navigation.push('ProjectDetail', { projectId: project.id })}>
+            <Chip title={project.name} />
+          </Pressable>
         )}
       </View>
+      <PageHeader title={cred.label} subtitle="Reveal requires your vault PIN" />
 
-      <Card>
-        <View layout={{ gap: 8 }}>
-          <MetaRow label="Username" value={cred.username === '' ? '—' : cred.username} />
-          <MetaRow label="Host" value={cred.host === '' ? '—' : cred.host} />
-          <MetaRow label="Created" value={formatDate(cred.createdAt)} />
-        </View>
-      </Card>
+      <ListGroup solid>
+        <MetaRow label="Username" value={cred.username === '' ? '—' : cred.username} />
+        <MetaRow label="Host" value={cred.host === '' ? '—' : cred.host} last />
+      </ListGroup>
+      <T step="micro" color={t.textMuted} lines={1}>{`CREATED ${formatDate(cred.createdAt)}`}</T>
 
-      <Card>
-        <View layout={{ gap: 10 }}>
-          <Text fontSize={13} fontWeight="semibold" color={t.textSecondary} numberOfLines={1} iosRenderer="core-text">SECRET VALUE</Text>
+      <Card variant="sunken">
+        <View layout={{ gap: SPACE[3] }}>
+          <Label title="Secret value" />
           {secret !== null ? (
             <>
               <View
-                layout={{ padding: 12, borderWidth: 1 }}
-                style={{ background: t.surfaceSunken, borderColor: t.borderLight, cornerRadius: 8 }}
+                layout={{ padding: SPACE[3], borderWidth: 1 }}
+                style={{ background: t.surfaceSolid, borderColor: t.borderLight, cornerRadius: RADIUS_MD }}
               >
-                <Text fontSize={15} color={t.textPrimary}>{secret}</Text>
+                <T step="heading" color={t.textPrimary}>{secret}</T>
               </View>
-              <Text fontSize={12} color={t.warning} numberOfLines={1} iosRenderer="core-text">
-                {`Hides automatically in ${secondsLeft}s. It is not copied or stored.`}
-              </Text>
-              <Button title="Hide now" variant="ghost" onPress={hide} />
+              <Notice tone="warning" message={`Hides automatically in ${secondsLeft}s. It is not copied or stored.`} />
+              <Button title="Hide now" variant="secondary" onPress={hide} />
             </>
           ) : !state.settings.connected ? (
-            <Text fontSize={13} color={t.textSecondary}>
+            <T step="body" color={t.textSecondary}>
               Not connected to a server, so there is nothing to reveal from. Secrets live in the encrypted
               desktop/server vault — connect in Settings, or reveal on desktop.
-            </Text>
+            </T>
           ) : (
             <>
-              <Text fontSize={13} color={t.textSecondary}>
+              <T step="body" color={t.textSecondary}>
                 Reveal asks your server to decrypt the value for this screen only, then auto-hides after
                 30 seconds. The vault PIN is sent with that one request and is never stored on this phone.
                 Credentials added here have no secret yet — set the value on desktop.
-              </Text>
+              </T>
               <TextField
                 key={`pin-${cred.id}`}
                 label="Vault PIN (6 digits)"
                 placeholder="••••••"
                 onChanged={setPin}
               />
-              {error !== null && <Text fontSize={13} color={t.danger}>{error}</Text>}
+              {error !== null && <Notice tone="danger" message={error} />}
               <Button title={busy ? 'Revealing…' : 'Reveal secret'} onPress={reveal} disabled={busy} />
             </>
           )}
@@ -129,12 +129,14 @@ export function CredentialDetailScreen({ navigation, route }: {
   )
 }
 
-function MetaRow({ label, value }: { label: string; value: string }) {
+function MetaRow({ label, value, last = false }: { label: string; value: string; last?: boolean }) {
   const t = useTheme()
   return (
-    <View layout={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-      <Text fontSize={13} color={t.textSecondary} numberOfLines={1} iosRenderer="core-text">{label}</Text>
-      <Text fontSize={13} fontWeight="medium" color={t.textPrimary} numberOfLines={1} iosRenderer="core-text">{value}</Text>
-    </View>
+    <ListRow last={last}>
+      <View layout={{ flexDirection: 'row', justifyContent: 'space-between', gap: SPACE[3] }}>
+        <T step="body" color={t.textSecondary} lines={1}>{label}</T>
+        <T step="body" weight="medium" color={t.textPrimary} lines={1}>{value}</T>
+      </View>
+    </ListRow>
   )
 }

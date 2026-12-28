@@ -1,11 +1,11 @@
 import { Text, View } from 'nitro-ui-renderer'
-import { useTheme } from './theme'
-import { RADIUS_MD } from './theme'
+import { FS, LINE_HEIGHT, RADIUS_MD, RADIUS_SM, SPACE, checkboxFill, useTheme } from './theme'
+import { AppIcon, T } from './ui'
 
 // Small markdown renderer for note previews: headings, paragraphs with
-// **bold** / `code` / links, bullets, square-checkbox checklists (matching
-// desktop), numbered lists, quotes, rules, fenced code and tables (last two
-// as preformatted blocks). Editing always shows the source, like desktop.
+// **bold** / `code` / links, bullets, read-only square checkboxes (matching
+// desktop markdown_view.rs), numbered lists, quotes, rules, fenced code and
+// tables (last two as preformatted blocks). Editing always shows the source.
 
 type Segment = { text: string; bold: boolean; code: boolean }
 
@@ -32,18 +32,19 @@ function inlineSegments(text: string): Segment[] {
   return segments.length > 0 ? segments : [{ text: '', bold: false, code: false }]
 }
 
-function Inline({ text, fontSize = 15, color }: { text: string; fontSize?: number; color?: string }) {
+function Inline({ text, size = FS.prose, color }: { text?: string; size?: number; color?: string }) {
   const t = useTheme()
   return (
     <View layout={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline' }}>
-      {inlineSegments(text).map((seg, i) => (
+      {inlineSegments(text ?? '').map((seg, i) => (
         <Text
           key={i}
-          fontSize={fontSize}
+          fontSize={size}
+          lineHeight={Math.round(size * LINE_HEIGHT)}
           fontWeight={seg.bold ? 'semibold' : 'regular'}
           color={seg.code ? t.accent : (color ?? t.textPrimary)}
-          style={seg.code ? { background: t.surfaceSunken, cornerRadius: 4 } : undefined}
-          layout={seg.code ? { paddingHorizontal: 4 } : undefined}
+          style={seg.code ? { background: t.surfaceSunken, cornerRadius: RADIUS_SM } : undefined}
+          layout={seg.code ? { paddingHorizontal: SPACE[1] } : undefined}
         >
           {seg.text}
         </Text>
@@ -56,10 +57,23 @@ function CodeBlock({ lines }: { lines: string[] }) {
   const t = useTheme()
   return (
     <View
-      layout={{ padding: 12, borderWidth: 1 }}
+      layout={{ padding: SPACE[3], borderWidth: 1 }}
       style={{ background: t.surfaceSunken, borderColor: t.borderSubtle, cornerRadius: RADIUS_MD }}
     >
-      <Text fontSize={13} color={t.textPrimary}>{lines.join('\n')}</Text>
+      <T step="small" color={t.textPrimary}>{lines.join('\n')}</T>
+    </View>
+  )
+}
+
+function Checkbox({ done }: { done: boolean }) {
+  const t = useTheme()
+  const fill = checkboxFill(t.isLight)
+  return (
+    <View
+      layout={{ width: 15, height: 15, alignItems: 'center', justifyContent: 'center', borderWidth: 1 }}
+      style={{ background: done ? fill : t.surfaceSunken, borderColor: done ? fill : t.borderLight, cornerRadius: 4 }}
+    >
+      {done && <AppIcon name="check" size={11} color="#ffffffff" />}
     </View>
   )
 }
@@ -99,10 +113,12 @@ export function MarkdownPreview({ body }: { body: string }) {
     const heading = /^(#{1,6})\s+(.*)$/.exec(trimmed)
     if (heading !== null) {
       const level = heading[1].length
-      const size = level === 1 ? 24 : level === 2 ? 20 : level === 3 ? 17 : 15
+      const text = heading[2]
       blocks.push(
-        <View key={key++} layout={{ gap: 6, marginTop: 6 }}>
-          <Text fontSize={size} fontWeight="semibold" color={t.textPrimary}>{heading[2]}</Text>
+        <View key={key++} layout={{ gap: SPACE[2], marginTop: SPACE[2] }}>
+          {level === 1 ? <T step="title" weight="semibold" color={t.textPrimary}>{text}</T>
+            : level === 2 ? <T step="heading" weight="semibold" color={t.textPrimary}>{text}</T>
+            : <T step="prose" weight="semibold" color={t.textPrimary}>{text}</T>}
           {level <= 2 && <View layout={{ height: 1 }} style={{ background: t.borderLight }} />}
         </View>,
       )
@@ -111,7 +127,7 @@ export function MarkdownPreview({ body }: { body: string }) {
     }
 
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      blocks.push(<View key={key++} layout={{ height: 1, marginVertical: 4 }} style={{ background: t.borderLight }} />)
+      blocks.push(<View key={key++} layout={{ height: 1, marginVertical: SPACE[1] }} style={{ background: t.borderLight }} />)
       i++
       continue
     }
@@ -134,8 +150,8 @@ export function MarkdownPreview({ body }: { body: string }) {
         i++
       }
       blocks.push(
-        <View key={key++} layout={{ flexDirection: 'row', gap: 12 }}>
-          <View layout={{ width: 3 }} style={{ background: t.accent }} />
+        <View key={key++} layout={{ flexDirection: 'row', gap: SPACE[3] }}>
+          <View layout={{ width: 2 }} style={{ background: t.accent }} />
           <View layout={{ flex: 1 }}>
             <Inline text={quote.join(' ')} color={t.textSecondary} />
           </View>
@@ -148,23 +164,28 @@ export function MarkdownPreview({ body }: { body: string }) {
     const bullet = /^[-*+]\s+(.*)$/.exec(trimmed)
     const numbered = /^\d+[.)]\s+(.*)$/.exec(trimmed)
     if (checklist !== null || bullet !== null || numbered !== null) {
-      const items: { marker: string; text: string; done: boolean }[] = []
+      const items: { marker: string; text: string; done: boolean; kind: 'check' | 'bullet' | 'number' }[] = []
       while (i < lines.length) {
         const l = lines[i].trim()
         const c = /^[-*]\s+\[([ xX])\]\s+(.*)$/.exec(l)
         const b = /^[-*+]\s+(.*)$/.exec(l)
         const n = /^(\d+[.)])\s+(.*)$/.exec(l)
-        if (c !== null) items.push({ marker: c[1] === ' ' ? '☐' : '☑', text: c[2], done: c[1] !== ' ' })
-        else if (b !== null) items.push({ marker: '•', text: b[1], done: false })
-        else if (n !== null) items.push({ marker: n[1], text: n[2], done: false })
+        if (c !== null) items.push({ marker: '', text: c[2], done: c[1] !== ' ', kind: 'check' })
+        else if (b !== null) items.push({ marker: '', text: b[1], done: false, kind: 'bullet' })
+        else if (n !== null) items.push({ marker: n[1], text: n[2], done: false, kind: 'number' })
         else break
         i++
       }
       blocks.push(
-        <View key={key++} layout={{ gap: 5 }}>
+        <View key={key++} layout={{ gap: SPACE[2] }}>
           {items.map((item, idx) => (
-            <View key={idx} layout={{ flexDirection: 'row', gap: 8, alignItems: 'flex-start' }}>
-              <Text fontSize={15} color={item.done ? t.success : t.textSecondary}>{item.marker}</Text>
+            <View key={idx} layout={{ flexDirection: 'row', gap: SPACE[2], alignItems: 'flex-start' }}>
+              {item.kind === 'check' ? <Checkbox done={item.done} />
+                : item.kind === 'bullet' ? (
+                  <View layout={{ width: 15, height: 15, alignItems: 'center', justifyContent: 'center' }}>
+                    <View layout={{ width: 5, height: 5 }} style={{ background: t.textSecondary, cornerRadius: 3 }} />
+                  </View>
+                ) : <T step="prose" color={t.textSecondary}>{item.marker}</T>}
               <View layout={{ flex: 1 }}>
                 <Inline text={item.text} color={item.done ? t.textSecondary : t.textPrimary} />
               </View>
@@ -183,7 +204,7 @@ export function MarkdownPreview({ body }: { body: string }) {
   }
 
   if (blocks.length === 0) {
-    return <Text fontSize={15} color={t.textMuted}>Nothing here yet. Switch to Edit and write something.</Text>
+    return <T step="prose" color={t.textMuted}>Nothing here yet. Switch to Edit and write something.</T>
   }
-  return <View layout={{ gap: 10 }}>{blocks}</View>
+  return <View layout={{ gap: SPACE[3] }}>{blocks}</View>
 }

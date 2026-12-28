@@ -94,3 +94,49 @@ export function useSystemDark(): boolean {
 export const RADIUS_SM = 6
 export const RADIUS_MD = 8
 export const RADIUS_LG = 12
+
+/** 4px spacing grid, matching GlassTheme::space_1..space_8. */
+export const SPACE = { 1: 4, 2: 8, 3: 12, 4: 16, 5: 20, 6: 24, 8: 32 } as const
+
+/** Type scale in points, matching theme.rs (11, 12, 13, 14, 15, 20, 28). */
+export const FS = {
+  micro: 11,
+  small: 12,
+  body: 13,
+  prose: 14,
+  heading: 15,
+  title: 20,
+  display: 28,
+} as const
+
+export const LINE_HEIGHT = 1.45
+
+/** Read-only markdown checkbox fill, matching desktop `checkbox_fill`. */
+export function checkboxFill(isLight: boolean): string {
+  return isLight ? '#1479efff' : '#4d9bf5ff'
+}
+
+/** Returns `#RRGGBB` at `alpha`, for faint tinted chips and active washes. */
+export function opacity(color: string, alpha: number): string {
+  const hex = Math.round(Math.max(0, Math.min(1, alpha)) * 255).toString(16).padStart(2, '0')
+  return `${color.slice(0, 7)}${hex}`
+}
+
+/** Stable colour for a tag or label, matching desktop `label_color` (FNV-1a). */
+export function labelColor(label: string, isLight: boolean): string {
+  let hash = 0x811c_9dc5
+  for (const byte of label.toLowerCase()) {
+    hash ^= byte.charCodeAt(0)
+    hash = Math.imul(hash, 0x0100_0193) >>> 0
+  }
+  const h = hash % 360
+  const s = 0.62
+  const l = isLight ? 0.36 : 0.68
+  const c = (1 - Math.abs(2 * l - 1)) * s
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1))
+  const m = l - c / 2
+  const [r, g, b] = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x]
+    : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x]
+  const byte = (v: number) => Math.round((v + m) * 255).toString(16).padStart(2, '0')
+  return `#${byte(r)}${byte(g)}${byte(b)}ff`
+}
