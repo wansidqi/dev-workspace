@@ -2376,12 +2376,18 @@ struct AuthUser {
 
 impl Shared {
     /// Opens or reuses a connection. The caller sets `set_user` for the
-    /// authenticated account before touching user-scoped data.
+    /// authenticated account before touching user-scoped data. A pooled
+    /// connection is pinged first: the database is remote (over a tunnel),
+    /// so an idle connection may already have been dropped, and reusing it
+    /// would fail the request's first statement instead of reconnecting.
     fn checkout(&self) -> Result<Connection, devspace_storage::StorageError> {
-        let pooled = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        match pooled {
-            Some(conn) => Ok(conn),
-            None => self.storage.connect(),
+        loop {
+            let pooled = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            match pooled {
+                Some(conn) if conn.ping() => return Ok(conn),
+                Some(_) => continue,
+                None => return self.storage.connect(),
+            }
         }
     }
 

@@ -138,6 +138,14 @@ impl Connection {
         &self.machine_id
     }
 
+    /// Whether the underlying connection still answers. A connection that sat
+    /// idle in a pool may have been dropped by the server or the network
+    /// (the MySQL server here is remote, over a tunnel); callers return it
+    /// to the pool and ping before reuse instead of failing a statement.
+    pub fn ping(&self) -> bool {
+        self.conn.borrow_mut().ping().is_ok()
+    }
+
     /// Switches which user's data this connection sees. `None` signs out;
     /// every repository call then fails until a user is set again.
     pub fn set_user(&self, user: Option<i64>) {
