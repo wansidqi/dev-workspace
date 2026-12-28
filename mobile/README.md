@@ -137,7 +137,10 @@ no commas, unique ignoring case, first spelling kept).
   session credential: anyone with the unlocked device can act as the account
   until Sign out. MMKV is unencrypted; a future version can move the token to
   a secure-storage Nitro module. Use HTTPS or a trusted LAN for the server
-  connection.
+  connection. Because the server is self-hosted, the Android build permits
+  cleartext HTTP to whatever base URL is configured
+  (`res/xml/network_security_config.xml`); without it Android blocks LAN
+  servers entirely. iOS permits local networking via `NSAllowsLocalNetworking`.
 - Attachments with risky extensions (the `core::is_launch_risky` list) are
   badged and never auto-opened.
 - Credential *setting* stays on desktop, where the PIN-derived vault key is.

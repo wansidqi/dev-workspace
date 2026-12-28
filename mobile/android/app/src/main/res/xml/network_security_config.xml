@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The DevSpace server is self-hosted and usually reached over plain HTTP on
+     a LAN or tailnet (the user enters its URL in Settings). Android blocks
+     cleartext by default at targetSdk 28+, which made the app unable to reach
+     the server at all; permit it here while keeping system trust anchors for
+     HTTPS validation. Use HTTPS (or a trusted network) for untrusted networks. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
